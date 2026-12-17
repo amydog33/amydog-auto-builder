@@ -1,13 +1,13 @@
 # 仓库模块导诊图（供 AI 快速定位，改代码前必读）
 - patch.py：总入口、版本号 PATCH_VERSION、功能总开关
-- patches/warp_suite.py：WARP/WireGuard 主逻辑（bind.go 断流自愈/换口/退避/快响应影子端口/标准HTTP3 QUIC-Initial 与双模态1-RTT伪装/无锁小包突发退让、netstack.go 低膨胀320队列+DNS(53)高优+QUIC FIFO零乱序、DNS对冲与SWR缓存、KeepAlive、gVisor LFN 16MB窗口、PR #7372）
+- patches/warp_suite.py：WARP/WireGuard 主逻辑（bind.go 断流自愈/换口/退避/快响应影子端口/Chrome GREASE+扩展乱序 HTTP3 QUIC-Initial 与双模态1-RTT伪装/无锁小包突发退让、send.go UDP>160B 零冗余填充、netstack.go 低膨胀320队列+DNS(53)高优+QUIC FIFO零乱序、DNS对冲与SWR缓存、KeepAlive、gVisor LFN 16MB窗口、PR #7372）
 - patches/files/wg_device/fast_rekey.go：WireGuard 快速重握、下行认证丢包率统计
 - patches/files/proxy_wireguard/：WireGuard 独立组件（cps_decoy.go 诱饵、ewma_health.go 健康度、route_watch_*.go Windows切网监听、zz_warp_v5914_test.go 单测）
 - patches/tcp_lightweight.py + patches/files/proxy_tun/zz_warp_speed_test.go：内置轻量 TCP 栈测速/视频吞吐、漫游唤醒卡死连接
 - patches/dns_and_sockopt.py：外层 UDP DNS 补发、DNS 多规则按名称/出站/IPOption 同服务器去重、Singleflight DoChan 隔离与正向乐观缓存刷新、DNS 防投毒防泄漏、多 IP 默认 Happy Eyeballs 竞速、WireGuard TCP 域名透传、全平台 4MB UDP 缓冲
 - patches/vpngate.py + patches/files/proxy_socks/vpngate_sstp.go：VPNGate 的 MS-SSTP、SoftEther SSL / SSL-UDP 加速
 - patches/files/proxy_socks/vpngate_openvpn.go：VPNGate 的 OpenVPN TCP/UDP 引擎
-- patches/core_tls.py + patches/files/transport_tls/record_fragment.go：Go TLS/x509 证书放行、SNI 分片(TCP_NODELAY防粘包)、VLESS 80 无TLS、gRPC 大窗口、WebSocket 64KB大缓冲、Hysteria2 BBR 防重复计入与防STARTUP锁死(PR #7632/#7679)、UDP 10091 HUD
+- patches/core_tls.py + patches/files/transport_tls/record_fragment.go：Go TLS/x509 证书放行、SNI 分片(TCP_NODELAY防粘包)、VLESS 80 无TLS、gRPC 大窗口、WebSocket 64KB大缓冲、Hysteria2 BBR 修复(PR #7632/#7679)与链式 1200B MTU/禁PMTUD/15s保活、UDP 入站 64KB 会话缓冲(PR #7676)、UDP 10091 HUD
 - patches/common.py：事务写入与通用辅助函数
 
 ## AI 修改规则

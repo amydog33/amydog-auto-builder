@@ -1003,7 +1003,7 @@ func wgHKDFExpandLabel(secret []byte, label string, outLen int) []byte {
 }
 
 func buildQUICTLSClientHello(scid []byte) []byte {
-\t// [WG-OBFS-V5.9.28] 贴近真实 HTTP/3 (Chromium/quic-go) 扩展集：补充 psk_key_exchange_modes 与完整 QUIC 传输参数
+\t// [WG-OBFS-V5.9.29] Chrome 110+ HTTP/3 扩展集：RFC 8701 GREASE (密码/组/版本/首尾扩展) + 随机扩展乱序 + 完整 QUIC 传输参数
 \tsnis := [...]string{
 \t\t"cloudflare.com",
 \t\t"www.cloudflare.com",
@@ -1017,42 +1017,82 @@ func buildQUICTLSClientHello(scid []byte) []byte {
 \tsni := snis[mrand.IntN(len(snis))]
 \tsniBytes := []byte(sni)
 
-\texts := make([]byte, 0, 288)
+\twgGrease := [...]uint16{
+\t\t0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a, 0x4a4a, 0x5a5a, 0x6a6a, 0x7a7a,
+\t\t0x8a8a, 0x9a9a, 0xaaaa, 0xbaba, 0xcaca, 0xdada, 0xeaea, 0xfafa,
+\t}
+\tgCipher := wgGrease[mrand.IntN(len(wgGrease))]
+\tgGroup := wgGrease[mrand.IntN(len(wgGrease))]
+\tgVer := wgGrease[mrand.IntN(len(wgGrease))]
+\tgExt1 := wgGrease[mrand.IntN(len(wgGrease))]
+\tgExt2 := wgGrease[(mrand.IntN(len(wgGrease)-1)+1)%len(wgGrease)]
+\tif gExt2 == gExt1 {
+\t\tgExt2 = wgGrease[(int(gExt1>>12)+3)%len(wgGrease)]
+\t}
+
+\textList := make([][]byte, 0, 8)
+
 \t// 1) server_name (0x0000)
 \tlistLen := 3 + len(sniBytes)
 \textLen := 2 + listLen
-\texts = append(exts, 0x00, 0x00, byte(extLen>>8), byte(extLen), byte(listLen>>8), byte(listLen), 0x00, byte(len(sniBytes)>>8), byte(len(sniBytes)))
-\texts = append(exts, sniBytes...)
-\t// 2) supported_groups (0x000a): x25519, secp256r1
-\texts = append(exts, 0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17)
+\te1 := make([]byte, 0, 4+extLen)
+\te1 = append(e1, 0x00, 0x00, byte(extLen>>8), byte(extLen), byte(listLen>>8), byte(listLen), 0x00, byte(len(sniBytes)>>8), byte(len(sniBytes)))
+\te1 = append(e1, sniBytes...)
+\textList = append(textList, e1)
+
+\t// 2) supported_groups (0x000a): GREASE, x25519, secp256r1
+\textList = append(textList, []byte{0x00, 0x0a, 0x00, 0x08, 0x00, 0x06, byte(gGroup >> 8), byte(gGroup), 0x00, 0x1d, 0x00, 0x17})
+
 \t// 3) application_layer_protocol_negotiation (0x0010): h3
-\texts = append(exts, 0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '3')
+\textList = append(textList, []byte{0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '3'})
+
 \t// 4) signature_algorithms (0x000d)
-\texts = append(exts, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01)
+\textList = append(textList, []byte{0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01})
+
 \t// 5) psk_key_exchange_modes (0x002d): psk_dhe_ke
-\texts = append(exts, 0x00, 0x2d, 0x00, 0x02, 0x01, 0x01)
-\t// 6) supported_versions (0x002b): TLS 1.3
-\texts = append(exts, 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04)
-\t// 7) key_share (0x0033): X25519 random 32B public key
+\textList = append(textList, []byte{0x00, 0x2d, 0x00, 0x02, 0x01, 0x01})
+
+\t// 6) supported_versions (0x002b): GREASE, TLS 1.3
+\textList = append(textList, []byte{0x00, 0x2b, 0x00, 0x05, 0x04, byte(gVer >> 8), byte(gVer), 0x03, 0x04})
+
+\t// 7) key_share (0x0033): GREASE 1B share + X25519 random 32B public key
 \tvar pubKey [32]byte
 \t_, _ = crand.Read(pubKey[:])
-\texts = append(exts, 0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20)
-\texts = append(exts, pubKey[:]...)
+\te7 := make([]byte, 0, 47)
+\te7 = append(e7, 0x00, 0x33, 0x00, 0x2b, 0x00, 0x29, byte(gGroup>>8), byte(gGroup), 0x00, 0x01, 0x00, 0x00, 0x1d, 0x00, 0x20)
+\te7 = append(e7, pubKey[:]...)
+\textList = append(textList, e7)
+
 \t// 8) quic_transport_parameters (0x0039)
 \ttp := make([]byte, 0, 56)
-\ttp = append(tp, 0x01, 0x02, 0x67, 0x10)                   // max_idle_timeout = 10000ms
-\ttp = append(tp, 0x03, 0x02, 0x45, 0xc0)                   // max_udp_payload_size = 1472
-\ttp = append(tp, 0x04, 0x04, 0x80, 0x10, 0x00, 0x00)       // initial_max_data = 1MB
-\ttp = append(tp, 0x05, 0x04, 0x80, 0x08, 0x00, 0x00)       // initial_max_stream_data_bidi_local = 512KB
-\ttp = append(tp, 0x06, 0x04, 0x80, 0x08, 0x00, 0x00)       // initial_max_stream_data_bidi_remote = 512KB
-\ttp = append(tp, 0x07, 0x04, 0x80, 0x08, 0x00, 0x00)       // initial_max_stream_data_uni = 512KB
-\ttp = append(tp, 0x08, 0x02, 0x40, 0x64)                   // initial_max_streams_bidi = 100
-\ttp = append(tp, 0x09, 0x02, 0x40, 0x64)                   // initial_max_streams_uni = 100
-\ttp = append(tp, 0x0e, 0x01, 0x04)                         // active_connection_id_limit = 4
-\ttp = append(tp, 0x0f, byte(len(scid)))                    // initial_source_connection_id
+\ttp = append(tp, 0x01, 0x02, 0x67, 0x10)             // max_idle_timeout = 10000ms
+\ttp = append(tp, 0x03, 0x02, 0x45, 0xc0)             // max_udp_payload_size = 1472
+\ttp = append(tp, 0x04, 0x04, 0x80, 0x10, 0x00, 0x00) // initial_max_data = 1MB
+\ttp = append(tp, 0x05, 0x04, 0x80, 0x08, 0x00, 0x00) // initial_max_stream_data_bidi_local = 512KB
+\ttp = append(tp, 0x06, 0x04, 0x80, 0x08, 0x00, 0x00) // initial_max_stream_data_bidi_remote = 512KB
+\ttp = append(tp, 0x07, 0x04, 0x80, 0x08, 0x00, 0x00) // initial_max_stream_data_uni = 512KB
+\ttp = append(tp, 0x08, 0x02, 0x40, 0x64)             // initial_max_streams_bidi = 100
+\ttp = append(tp, 0x09, 0x02, 0x40, 0x64)             // initial_max_streams_uni = 100
+\ttp = append(tp, 0x0e, 0x01, 0x04)                   // active_connection_id_limit = 4
+\ttp = append(tp, 0x0f, byte(len(scid)))              // initial_source_connection_id
 \ttp = append(tp, scid...)
-\texts = append(exts, 0x00, 0x39, byte(len(tp)>>8), byte(len(tp)))
-\texts = append(exts, tp...)
+\te8 := make([]byte, 0, 4+len(tp))
+\te8 = append(e8, 0x00, 0x39, byte(len(tp)>>8), byte(len(tp)))
+\te8 = append(e8, tp...)
+\textList = append(textList, e8)
+
+\t// Chrome 110+ 随机洗牌扩展顺序，避免固定 JA4/TLS 指纹序列特征
+\tmrand.Shuffle(len(extList), func(i, j int) {
+\t\textList[i], extList[j] = extList[j], extList[i]
+\t})
+
+\texts := make([]byte, 0, 320)
+\t// 首尾 GREASE 扩展
+\texts = append(exts, byte(gExt1>>8), byte(gExt1), 0x00, 0x00)
+\tfor _, ext := range extList {
+\t\texts = append(exts, ext...)
+\t}
+\texts = append(exts, byte(gExt2>>8), byte(gExt2), 0x00, 0x01, 0x00)
 
 \tvar rnd [32]byte
 \t_, _ = crand.Read(rnd[:])
@@ -1060,7 +1100,7 @@ func buildQUICTLSClientHello(scid []byte) []byte {
 \tbody = append(body, 0x03, 0x03) // legacy_version TLS 1.2
 \tbody = append(body, rnd[:]...)
 \tbody = append(body, 0x00) // empty legacy_session_id (QUIC TLS 1.3)
-\tbody = append(body, 0x00, 0x06, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03)
+\tbody = append(body, 0x00, 0x08, byte(gCipher>>8), byte(gCipher), 0x13, 0x01, 0x13, 0x02, 0x13, 0x03)
 \tbody = append(body, 0x01, 0x00) // legacy_compression_methods
 \tbody = append(body, byte(len(exts)>>8), byte(len(exts)))
 \tbody = append(body, exts...)
@@ -1788,56 +1828,60 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
             else:
                 print(f"  ✔ [WARP/FastRekey] {dev_go_path} 已包含实例绑定与重握钩子 (幂等跳过)")
 
-        # [WG-V5.8.7-ANTI-BLOCK] 内层 AEAD 密文随机零填充打散 (仅 <=360B 非 KeepAlive 小/中包随机补 0~176B，100% 兼容 BoringTun)
+        # [WG-AEAD-PAD-V5.9.29] 内层 AEAD 密文随机零填充打散 (TCP 小中包与 UDP<=160B 微包打散，UDP>160B 豁免防 Hysteria2 链式有效载荷膨胀)
         wg_send_path = os.path.join(wg_local_dir, "device", "send.go")
         if os.path.exists(wg_send_path):
             with open(wg_send_path, "r", encoding="utf-8") as f:
                 wg_send_code = f.read()
-            if "[WG-AEAD-PAD-V5.9.5]" in wg_send_code:
-                print(f"  ✔ [WARP/AEADPad] {wg_send_path} 已包含 V5.9.5 内层长度打散 (幂等跳过)")
+            if "[WG-AEAD-PAD-V5.9.29]" in wg_send_code:
+                print(f"  ✔ [WARP/AEADPad] {wg_send_path} 已包含 V5.9.29 内层长度打散 (幂等跳过)")
             else:
                 old_pz = "\tvar paddingZeros [PaddingMultiple]byte"
-                new_pz = "\tvar paddingZeros [PaddingMultiple * 12]byte // [WG-AEAD-PAD-V5.9.5]"
+                new_pz = "\tvar paddingZeros [PaddingMultiple * 12]byte // [WG-AEAD-PAD-V5.9.29]"
                 old_pad = (
                     "\t\t\t// pad content to multiple of 16\n"
                     "\t\t\tpaddingSize := calculatePaddingSize(len(elem.packet), int(device.tun.mtu.Load()))\n"
                     "\t\t\telem.packet = append(elem.packet, paddingZeros[:paddingSize]...)"
                 )
                 new_pad = (
-                    "\t\t\t// [WG-AEAD-PAD-V5.9.5] 纯 TCP ACK 轻量打散 0~32B，交互与 TLS ClientHello(<=512B) 随机补 0~112B，空 KeepAlive 不填零\n"
+                    "\t\t\t// [WG-AEAD-PAD-V5.9.29] 纯 TCP ACK 轻量打散 0~32B，TCP/小UDP(<=160B) 随机补 0~112B；UDP>160B(如链式 Hysteria2) 免额外零填充防开销放大\n"
                     "\t\t\teffMTU := int(device.tun.mtu.Load())\n"
                     "\t\t\tpaddingSize := calculatePaddingSize(len(elem.packet), effMTU)\n"
                     "\t\t\tif len(elem.packet) > 0 && len(elem.packet) <= 640 {\n"
-                    "\t\t\t\tisPureAck := false\n"
                     "\t\t\t\tver := elem.packet[0] >> 4\n"
-                    "\t\t\t\tif ver == 4 && len(elem.packet) >= 40 && elem.packet[9] == 6 {\n"
-                    "\t\t\t\t\tihl := int(elem.packet[0]&0x0f) * 4\n"
-                    "\t\t\t\t\tif ihl >= 20 && len(elem.packet) >= ihl+20 {\n"
-                    "\t\t\t\t\t\ttcpHL := int(elem.packet[ihl+12]>>4) * 4\n"
-                    "\t\t\t\t\t\tif tcpHL >= 20 && len(elem.packet) <= ihl+tcpHL && (elem.packet[ihl+13]&0x02) == 0 {\n"
+                    "\t\t\t\tisLargeUDP := (ver == 4 && len(elem.packet) >= 20 && elem.packet[9] == 17 && len(elem.packet) > 160) ||\n"
+                    "\t\t\t\t\t(ver == 6 && len(elem.packet) >= 40 && elem.packet[6] == 17 && len(elem.packet) > 160)\n"
+                    "\t\t\t\tif !isLargeUDP {\n"
+                    "\t\t\t\t\tisPureAck := false\n"
+                    "\t\t\t\t\tif ver == 4 && len(elem.packet) >= 40 && elem.packet[9] == 6 {\n"
+                    "\t\t\t\t\t\tihl := int(elem.packet[0]&0x0f) * 4\n"
+                    "\t\t\t\t\t\tif ihl >= 20 && len(elem.packet) >= ihl+20 {\n"
+                    "\t\t\t\t\t\t\ttcpHL := int(elem.packet[ihl+12]>>4) * 4\n"
+                    "\t\t\t\t\t\t\tif tcpHL >= 20 && len(elem.packet) <= ihl+tcpHL && (elem.packet[ihl+13]&0x02) == 0 {\n"
+                    "\t\t\t\t\t\t\t\tisPureAck = true\n"
+                    "\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t} else if ver == 6 && len(elem.packet) >= 60 && elem.packet[6] == 6 {\n"
+                    "\t\t\t\t\t\ttcpHL := int(elem.packet[52]>>4) * 4\n"
+                    "\t\t\t\t\t\tif tcpHL >= 20 && len(elem.packet) <= 40+tcpHL && (elem.packet[53]&0x02) == 0 {\n"
                     "\t\t\t\t\t\t\tisPureAck = true\n"
                     "\t\t\t\t\t\t}\n"
                     "\t\t\t\t\t}\n"
-                    "\t\t\t\t} else if ver == 6 && len(elem.packet) >= 60 && elem.packet[6] == 6 {\n"
-                    "\t\t\t\t\ttcpHL := int(elem.packet[52]>>4) * 4\n"
-                    "\t\t\t\t\tif tcpHL >= 20 && len(elem.packet) <= 40+tcpHL && (elem.packet[53]&0x02) == 0 {\n"
-                    "\t\t\t\t\t\tisPureAck = true\n"
+                    "\t\t\t\t\tz := elem.nonce ^ uint64(time.Now().UnixNano())\n"
+                    "\t\t\t\t\tz = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9\n"
+                    "\t\t\t\t\tz = (z ^ (z >> 27)) * 0x94d049bb133111eb\n"
+                    "\t\t\t\t\tmod := uint64(8)\n"
+                    "\t\t\t\t\tif isPureAck {\n"
+                    "\t\t\t\t\t\tmod = 3\n"
                     "\t\t\t\t\t}\n"
-                    "\t\t\t\t}\n"
-                    "\t\t\t\tz := elem.nonce ^ uint64(time.Now().UnixNano())\n"
-                    "\t\t\t\tz = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9\n"
-                    "\t\t\t\tz = (z ^ (z >> 27)) * 0x94d049bb133111eb\n"
-                    "\t\t\t\tmod := uint64(8)\n"
-                    "\t\t\t\tif isPureAck {\n"
-                    "\t\t\t\t\tmod = 3\n"
-                    "\t\t\t\t}\n"
-                    "\t\t\t\textra := int((z^(z>>31))%mod) * PaddingMultiple\n"
-                    "\t\t\t\tmaxCap := cap(elem.packet) - 16\n"
-                    "\t\t\t\tif effMTU > 0 && effMTU < maxCap {\n"
-                    "\t\t\t\t\tmaxCap = effMTU\n"
-                    "\t\t\t\t}\n"
-                    "\t\t\t\tif len(elem.packet)+paddingSize+extra <= maxCap && paddingSize+extra <= len(paddingZeros) {\n"
-                    "\t\t\t\t\tpaddingSize += extra\n"
+                    "\t\t\t\t\textra := int((z^(z>>31))%mod) * PaddingMultiple\n"
+                    "\t\t\t\t\tmaxCap := cap(elem.packet) - 16\n"
+                    "\t\t\t\t\tif effMTU > 0 && effMTU < maxCap {\n"
+                    "\t\t\t\t\t\tmaxCap = effMTU\n"
+                    "\t\t\t\t\t}\n"
+                    "\t\t\t\t\tif len(elem.packet)+paddingSize+extra <= maxCap && paddingSize+extra <= len(paddingZeros) {\n"
+                    "\t\t\t\t\t\tpaddingSize += extra\n"
+                    "\t\t\t\t\t}\n"
                     "\t\t\t\t}\n"
                     "\t\t\t}\n"
                     "\t\t\telem.packet = append(elem.packet, paddingZeros[:paddingSize]...)"
@@ -1847,7 +1891,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                 wg_send_code = wg_send_code.replace(old_pz, new_pz, 1).replace(old_pad, new_pad, 1)
                 with open(wg_send_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(wg_send_code)
-                print(f"  ✔ [WARP/AEADPad] 已为 {wg_send_path} 注入 V5.9.5 内层打散 (纯ACK 0~32B / <=512B 交互包 0~112B / 大包零损耗)")
+                print(f"  ✔ [WARP/AEADPad] 已为 {wg_send_path} 注入 V5.9.29 内层打散 (纯ACK 0~32B / TCP&微UDP 0~112B / UDP>160B 零冗余)")
 
         # proxy/wireguard/netstack.go: DNS 单次 1.2s 超时、350ms 备用查询、60s 最小缓存。
         # IPv4 先到后最多等 80ms，IPv6 先到后给 IPv4 280ms 余量；TCP 候选间隔缩至 180ms。

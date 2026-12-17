@@ -306,6 +306,69 @@ def apply_core_tls_and_transport_patches():
             print("  ✔ [Hysteria2/BBR] 已成功移植 PR #7632/#7679 修复 (消除 bytesInFlight 复计与 STARTUP 锁死低速)")
 
     # =========================================================================
+    # 4.3 Hysteria2 链式代理 MTU 对齐与防 PMTUD 黑洞 (dialer.go)
+    #     当 Hysteria2 走 DialerProxy (如经由 WireGuard 链式代理) 时，锁定 1200B 初始包并
+    #     禁用内层 PMTUD 与 GSO，避免 1350~1452B 探测包在 WG 隧道内二次分片/丢包，并开启 15s 保活
+    # =========================================================================
+    hy_dialer_path = "transport/internet/hysteria/dialer.go"
+    if os.path.exists(hy_dialer_path):
+        with open(hy_dialer_path, "r", encoding="utf-8") as f:
+            hy_code = f.read()
+        if "[HY2-CHAIN-MTU-V5.9.29]" in hy_code:
+            print("  ✔ [Hysteria2/ChainMTU] 已包含链式代理 1200B MTU 与防 PMTUD 保护 (幂等跳过)")
+        else:
+            old_idle = (
+                "\tif quicParams.MaxIdleTimeout == 0 {\n"
+                "\t\tquicConfig.MaxIdleTimeout = 30 * time.Second\n"
+                "\t}"
+            )
+            new_idle = (
+                old_idle
+                + "\n\t// [HY2-CHAIN-MTU-V5.9.29] 链式代理(DialerProxy/WireGuard)下锁定 1200B QUIC 首包、禁用内层 PMTUD 防分片黑洞并启用 15s 保活稳住 NAT\n"
+                "\tchainedProxy := c.socketConfig != nil && len(c.socketConfig.DialerProxy) > 0\n"
+                "\tif chainedProxy {\n"
+                "\t\tquicConfig.DisablePathMTUDiscovery = true\n"
+                "\t\tif quicConfig.InitialPacketSize == 0 {\n"
+                "\t\t\tquicConfig.InitialPacketSize = 1200\n"
+                "\t\t}\n"
+                "\t\tif quicConfig.KeepAlivePeriod == 0 {\n"
+                "\t\t\tquicConfig.KeepAlivePeriod = 15 * time.Second\n"
+                "\t\t}\n"
+                "\t}"
+            )
+            old_tr = "tr := &quic.Transport{Conn: pktConn, DisableGSO: quicParams.DisableGSO}"
+            new_tr = "tr := &quic.Transport{Conn: pktConn, DisableGSO: quicParams.DisableGSO || chainedProxy}"
+            if old_idle not in hy_code or old_tr not in hy_code:
+                raise RuntimeError(f"❌ [Hysteria2/ChainMTU] 未能在 {hy_dialer_path} 匹配 quicConfig/Transport 锚点")
+            hy_code = hy_code.replace(old_idle, new_idle, 1).replace(old_tr, new_tr, 1)
+            with open(hy_dialer_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(hy_code)
+            print("  ✔ [Hysteria2/ChainMTU] 已为链式 Hysteria2 锁定 1200B QUIC 首包、禁用内层 PMTUD/GSO 并开启 15s 保活")
+
+    # =========================================================================
+    # 4.4 UDP 入站会话缓冲扩充至 64 KiB (移植 XTLS/Xray-core 上游 PR #7676)
+    #     将 16KB 提升至 64KB，减轻高并发 UDP / QUIC / 游戏流量突发丢包
+    # =========================================================================
+    udp_worker_path = "app/proxyman/inbound/worker.go"
+    if os.path.exists(udp_worker_path):
+        with open(udp_worker_path, "r", encoding="utf-8") as f:
+            worker_code = f.read()
+        if "[UDP-BUF-64K-V5.9.29]" in worker_code:
+            print("  ✔ [Inbound/UDP64K] 已包含 PR #7676 64KB UDP 会话缓冲 (幂等跳过)")
+        else:
+            old_udp_pipe = "pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))"
+            new_udp_pipe = (
+                "pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(64*1024)) "
+                "// [UDP-BUF-64K-V5.9.29] 移植 PR #7676 扩充 UDP 入站会话缓冲至 64KB 防突发丢包"
+            )
+            if old_udp_pipe not in worker_code:
+                raise RuntimeError(f"❌ [Inbound/UDP64K] 未能在 {udp_worker_path} 匹配 pipe.WithSizeLimit(16*1024) 锚点")
+            worker_code = worker_code.replace(old_udp_pipe, new_udp_pipe, 1)
+            with open(udp_worker_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(worker_code)
+            print("  ✔ [Inbound/UDP64K] 已将 UDP 入站会话缓冲从 16KB 扩充至 64KB (PR #7676)")
+
+    # =========================================================================
     # 5. 动态提取变量注入 UDP 10091 HUD 单连接复用广播钩子 (幂等保护)
     # =========================================================================
     disp_path = "app/dispatcher/default.go"
