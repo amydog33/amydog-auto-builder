@@ -1,13 +1,13 @@
 # 仓库模块导诊图（供 AI 快速定位，改代码前必读）
 - patch.py：总入口、版本号 PATCH_VERSION、功能总开关
-- patches/warp_suite.py：WARP/WireGuard 主逻辑（bind.go 断流自愈/换口/退避/影子端口/QUIC伪装、netstack.go DNS对冲与SWR缓存、KeepAlive、gVisor调优、PR #7372）
+- patches/warp_suite.py：WARP/WireGuard 主逻辑（bind.go 断流自愈/换口/退避/影子端口/QUIC伪装、小包抖动对冲防顿挫、netstack.go DNS对冲与SWR缓存、KeepAlive、gVisor LFN 16MB窗口、PR #7372）
 - patches/files/wg_device/fast_rekey.go：WireGuard 快速重握、下行认证丢包率统计
 - patches/files/proxy_wireguard/：WireGuard 独立组件（cps_decoy.go 诱饵、ewma_health.go 健康度、route_watch_*.go Windows切网监听、zz_warp_v5914_test.go 单测）
 - patches/tcp_lightweight.py + patches/files/proxy_tun/zz_warp_speed_test.go：内置轻量 TCP 栈测速/视频吞吐、漫游唤醒卡死连接
-- patches/dns_and_sockopt.py：外层 UDP DNS 补发去重、WireGuard TCP 域名透传、Windows 4MB UDP 缓冲
+- patches/dns_and_sockopt.py：外层 UDP DNS 补发去重、WireGuard TCP 域名透传、Windows/Linux/macOS 全平台 4MB UDP 缓冲
 - patches/vpngate.py + patches/files/proxy_socks/vpngate_sstp.go：VPNGate 的 MS-SSTP、SoftEther SSL / SSL-UDP 加速
 - patches/files/proxy_socks/vpngate_openvpn.go：VPNGate 的 OpenVPN TCP/UDP 引擎
-- patches/core_tls.py + patches/files/transport_tls/record_fragment.go：Go TLS/x509 证书放行、SNI 分片、VLESS 80 无TLS、gRPC 大窗口、UDP 10091 HUD
+- patches/core_tls.py + patches/files/transport_tls/record_fragment.go：Go TLS/x509 证书放行、SNI 分片(TCP_NODELAY防粘包)、VLESS 80 无TLS、gRPC 大窗口、WebSocket 64KB大缓冲、UDP 10091 HUD
 - patches/common.py：事务写入与通用辅助函数
 
 ## AI 修改规则
