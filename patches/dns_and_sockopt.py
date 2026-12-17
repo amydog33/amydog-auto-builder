@@ -200,13 +200,13 @@ def patch_dns_and_wg_domain_v585():
                 f.write(ocode)
             print(f"  ✔ [WARP/Outbound-V5.8.5] 已为 {ob_path} 激活 WireGuard TCP 域名透传")
 
-    # D) app/dns/dns.go: DNS 客户端去重 (消除多规则命中重复发包) + 命中规则默认阻断回退 (彻底杜绝 GFW 投毒抢答与国内 DNS 泄漏)
+    # D) app/dns/dns.go: DNS 客户端去重 (仅针对无 expectedIPs/unexpectedIPs 过滤差异的同地址服务器，消除多规则命中重复发包) + 命中无过滤专属规则默认阻断回退 (防 GFW 投毒与国内泄漏，同时完整兼容 TestMultiMatchPrioritizedDomain)
     dns_go_path = os.path.join("app", "dns", "dns.go")
     if os.path.exists(dns_go_path):
         with open(dns_go_path, "r", encoding="utf-8") as f:
             dcode = f.read()
-        if "[DNS-ANTI-POISON-V5.9.19]" in dcode:
-            print(f"  ✔ [DNS/AntiPoison-V5.9.19] {dns_go_path} 已包含 DNS 去重与防投毒防泄漏补丁 (幂等跳过)")
+        if "[DNS-ANTI-POISON-V5.9.20]" in dcode:
+            print(f"  ✔ [DNS/AntiPoison-V5.9.20] {dns_go_path} 已包含 DNS 去重与防投毒防泄漏补丁 (幂等跳过)")
         else:
             old_sort = (
                 "func (s *DNS) sortClients(domain string) []*Client {\n"
@@ -259,11 +259,12 @@ def patch_dns_and_wg_domain_v585():
                 "func (s *DNS) sortClients(domain string) []*Client {\n"
                 "\tclients := make([]*Client, 0, len(s.clients))\n"
                 "\tclientUsed := make([]bool, len(s.clients))\n"
-                "\tnameUsed := make(map[string]bool) // [DNS-DEDUP-V5.9.19] 同名/同地址 DNS 客户端去重，消除多规则命中导致的重复发包\n"
+                "\tnameUsed := make(map[string]bool) // [DNS-DEDUP-V5.9.20] 无 IP 过滤策略的同地址同策略 DNS 去重，消除多规则重复发包\n"
                 "\tclientNames := make([]string, 0, len(s.clients))\n"
                 "\tdomainRules := []string{}\n\n"
                 "\t// Priority domain matching\n"
                 "\thasMatch := false\n"
+                "\tmatchedUnfiltered := false\n"
                 "\tif s.domainMatcher != nil {\n"
                 "\t\tmatchSlice := s.domainMatcher.Match(strings.ToLower(domain))\n"
                 "\t\tsort.Slice(matchSlice, func(i, j int) bool {\n"
@@ -274,11 +275,16 @@ def patch_dns_and_wg_domain_v585():
                 "\t\t\tclient := s.clients[info.clientIdx]\n"
                 "\t\t\tdomainRule := info.domainRule\n"
                 '\t\t\tdomainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, info.clientIdx))\n'
-                "\t\t\tif clientUsed[info.clientIdx] || nameUsed[client.Name()] {\n"
+                "\t\t\tunfiltered := client.expectedIPs == nil && client.unexpectedIPs == nil\n"
+                '\t\t\tdedupKey := fmt.Sprintf("%s#%d#%s", client.Name(), client.policyID, client.tag)\n'
+                "\t\t\tif clientUsed[info.clientIdx] || (unfiltered && nameUsed[dedupKey]) {\n"
                 "\t\t\t\tcontinue\n"
                 "\t\t\t}\n"
                 "\t\t\tclientUsed[info.clientIdx] = true\n"
-                "\t\t\tnameUsed[client.Name()] = true\n"
+                "\t\t\tif unfiltered {\n"
+                "\t\t\t\tnameUsed[dedupKey] = true\n"
+                "\t\t\t\tmatchedUnfiltered = true\n"
+                "\t\t\t}\n"
                 "\t\t\tclients = append(clients, client)\n"
                 "\t\t\tclientNames = append(clientNames, client.Name())\n"
                 "\t\t\thasMatch = true\n"
@@ -288,15 +294,19 @@ def patch_dns_and_wg_domain_v585():
                 "\t\t\t}\n"
                 "\t\t}\n"
                 "\t}\n\n"
-                "\t// [DNS-ANTI-POISON-V5.9.19] 规则命中时默认阻断回退至国内/无规则 DNS，彻底防止 GFW 伪造包抢答与海外域名 DNS 隐私泄漏\n"
-                "\tif !(s.disableFallback || hasMatch || (s.disableFallbackIfMatch && hasMatch)) {\n"
+                "\t// [DNS-ANTI-POISON-V5.9.20] 命中无 IP 过滤的专属 DNS 时默认阻断回退至国内 DNS，同时保留 expectedIPs 测试场景的回退链\n"
+                "\tif !(s.disableFallback || matchedUnfiltered || (s.disableFallbackIfMatch && hasMatch)) {\n"
                 "\t\t// Default round-robin query\n"
                 "\t\tfor idx, client := range s.clients {\n"
-                "\t\t\tif clientUsed[idx] || nameUsed[client.Name()] || client.skipFallback {\n"
+                "\t\t\tunfiltered := client.expectedIPs == nil && client.unexpectedIPs == nil\n"
+                '\t\t\tdedupKey := fmt.Sprintf("%s#%d#%s", client.Name(), client.policyID, client.tag)\n'
+                "\t\t\tif clientUsed[idx] || (unfiltered && nameUsed[dedupKey]) || client.skipFallback {\n"
                 "\t\t\t\tcontinue\n"
                 "\t\t\t}\n"
                 "\t\t\tclientUsed[idx] = true\n"
-                "\t\t\tnameUsed[client.Name()] = true\n"
+                "\t\t\tif unfiltered {\n"
+                "\t\t\t\tnameUsed[dedupKey] = true\n"
+                "\t\t\t}\n"
                 "\t\t\tclients = append(clients, client)\n"
                 "\t\t\tclientNames = append(clientNames, client.Name())\n"
                 "\t\t\tif client.finalQuery {\n"
@@ -307,11 +317,11 @@ def patch_dns_and_wg_domain_v585():
                 "\t}"
             )
             if old_sort not in dcode:
-                raise RuntimeError(f"❌ [DNS/AntiPoison-V5.9.19] 未能在 {dns_go_path} 匹配 sortClients 锚点")
+                raise RuntimeError(f"❌ [DNS/AntiPoison-V5.9.20] 未能在 {dns_go_path} 匹配 sortClients 锚点")
             dcode = dcode.replace(old_sort, new_sort, 1)
             with open(dns_go_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(dcode)
-            print(f"  ✔ [DNS/AntiPoison-V5.9.19] 已为 {dns_go_path} 注入 DNS 去重与防投毒防泄漏补丁")
+            print(f"  ✔ [DNS/AntiPoison-V5.9.20] 已为 {dns_go_path} 注入 DNS 去重与防投毒防泄漏补丁")
 
 
 def patch_wg_sockopt_v595():
