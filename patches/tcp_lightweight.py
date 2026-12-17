@@ -27,8 +27,8 @@ def patch_xray_lightweight_tcp_v581():
 
     replacements = [
         # 保留接收缓存大小与注册修复；仅远端隧道加快起步与 ACK，丢包和重传处理沿用上游。
-        ("\ttcpWindow = 256 << 10", "\ttcpWindow = 1 << 20 // [XRAY-TCPLW-V5.9.12] 256KB -> 1MB"),
-        ("\ttcpLargeWindow = 1 << 20", "\ttcpLargeWindow = 2 << 20 // [XRAY-TCPLW-V5.9.3] 1MB -> 2MB"),
+        ("\ttcpWindow = 256 << 10", "\ttcpWindow = 2 << 20 // [XRAY-TCPLW-V5.9.16] 256KB -> 2MB"),
+        ("\ttcpLargeWindow = 1 << 20", "\ttcpLargeWindow = 4 << 20 // [XRAY-TCPLW-V5.9.16] 1MB -> 4MB"),
         ("\ttcpWindowShift = 5", "\ttcpWindowShift = 6 // [XRAY-TCPLW-V5.9.3] 5 -> 6 (max 4MB)"),
         ("\ttcpHeld = 1024", "\ttcpHeld = 4096 // [XRAY-TCPLW-V5.9.0] 1024 -> 4096"),
         (
