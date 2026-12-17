@@ -255,6 +255,57 @@ def apply_core_tls_and_transport_patches():
                 print("  ⚠ [WebSocket Turbo] 未能在 dialer.go 匹配 Dialer 锚点，跳过")
 
     # =========================================================================
+    # 4.2 Hysteria2 BBR 修复 (移植 XTLS/Xray-core 上游 PR #7632 + #7679)
+    #     1) 修复 OnPacketSent 对 bytesInFlight 重复计入导致采样偏低/退静默判定失效 (#7632)
+    #     2) STARTUP 阶段防轻量 ACK 细流误触发退出 STARTUP 锁死低速 (#7679)
+    # =========================================================================
+    bbr_path = "transport/internet/hysteria/congestion/bbr/bbr_sender.go"
+    if os.path.exists(bbr_path):
+        with open(bbr_path, "r", encoding="utf-8") as f:
+            bbr_code = f.read()
+        if "[HY2-BBR-V5.9.28]" in bbr_code:
+            print("  ✔ [Hysteria2/BBR] 已包含 PR #7632/#7679 修复 (幂等跳过)")
+        else:
+            old_sent = (
+                "\tb.lastSentPacket = packetNumber\n"
+                "\tb.bytesInFlight = bytesInFlight\n\n"
+                "\tif bytesInFlight == 0 {\n"
+                "\t\tb.exitingQuiescence = true\n"
+                "\t}\n\n"
+                "\tb.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)"
+            )
+            new_sent = (
+                "\tb.lastSentPacket = packetNumber\n"
+                "\tb.bytesInFlight = bytesInFlight\n\n"
+                "\t// [HY2-BBR-V5.9.28] quic-go 已在调用前计入 bytesInFlight，扣除当前可重传包大小防止采样重复计入 (#7632)\n"
+                "\tpriorInFlight := bytesInFlight\n"
+                "\tif isRetransmittable {\n"
+                "\t\tpriorInFlight -= bytes\n"
+                "\t\tif priorInFlight == 0 {\n"
+                "\t\t\tb.exitingQuiescence = true\n"
+                "\t\t}\n"
+                "\t}\n\n"
+                "\tb.sampler.OnPacketSent(sentTime, packetNumber, bytes, priorInFlight, isRetransmittable)"
+            )
+            old_app = "\tif bytesInFlight < b.getTargetCongestionWindow(1) {\n\t\tb.sampler.OnAppLimited()\n\t}"
+            new_app = (
+                "\ttarget := b.getTargetCongestionWindow(1)\n"
+                "\tif !b.isAtFullBandwidth {\n"
+                "\t\t// [HY2-BBR-V5.9.28] STARTUP 期至少半窗在途才允许退出，防止下载期 ACK 细流锁死低带宽 (#7679)\n"
+                "\t\ttarget = max(target, b.congestionWindow/2)\n"
+                "\t}\n"
+                "\tif bytesInFlight < target {\n"
+                "\t\tb.sampler.OnAppLimited()\n"
+                "\t}"
+            )
+            if old_sent not in bbr_code or old_app not in bbr_code:
+                raise RuntimeError(f"❌ [Hysteria2/BBR] 未能在 {bbr_path} 匹配 PR #7632/#7679 锚点")
+            bbr_code = bbr_code.replace(old_sent, new_sent, 1).replace(old_app, new_app, 1)
+            with open(bbr_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(bbr_code)
+            print("  ✔ [Hysteria2/BBR] 已成功移植 PR #7632/#7679 修复 (消除 bytesInFlight 复计与 STARTUP 锁死低速)")
+
+    # =========================================================================
     # 5. 动态提取变量注入 UDP 10091 HUD 单连接复用广播钩子 (幂等保护)
     # =========================================================================
     disp_path = "app/dispatcher/default.go"

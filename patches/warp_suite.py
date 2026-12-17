@@ -1003,17 +1003,21 @@ func wgHKDFExpandLabel(secret []byte, label string, outLen int) []byte {
 }
 
 func buildQUICTLSClientHello(scid []byte) []byte {
+\t// [WG-OBFS-V5.9.28] 贴近真实 HTTP/3 (Chromium/quic-go) 扩展集：补充 psk_key_exchange_modes 与完整 QUIC 传输参数
 \tsnis := [...]string{
 \t\t"cloudflare.com",
 \t\t"www.cloudflare.com",
+\t\t"one.one.one.one",
+\t\t"cloudflare-dns.com",
 \t\t"dash.cloudflare.com",
 \t\t"workers.cloudflare.com",
 \t\t"speed.cloudflare.com",
+\t\t"cloudflare-quic.com",
 \t}
 \tsni := snis[mrand.IntN(len(snis))]
 \tsniBytes := []byte(sni)
 
-\texts := make([]byte, 0, 224)
+\texts := make([]byte, 0, 288)
 \t// 1) server_name (0x0000)
 \tlistLen := 3 + len(sniBytes)
 \textLen := 2 + listLen
@@ -1025,19 +1029,26 @@ func buildQUICTLSClientHello(scid []byte) []byte {
 \texts = append(exts, 0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '3')
 \t// 4) signature_algorithms (0x000d)
 \texts = append(exts, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01)
-\t// 5) supported_versions (0x002b): TLS 1.3
+\t// 5) psk_key_exchange_modes (0x002d): psk_dhe_ke
+\texts = append(exts, 0x00, 0x2d, 0x00, 0x02, 0x01, 0x01)
+\t// 6) supported_versions (0x002b): TLS 1.3
 \texts = append(exts, 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04)
-\t// 6) key_share (0x0033): X25519 random 32B public key
+\t// 7) key_share (0x0033): X25519 random 32B public key
 \tvar pubKey [32]byte
 \t_, _ = crand.Read(pubKey[:])
 \texts = append(exts, 0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20)
 \texts = append(exts, pubKey[:]...)
-\t// 7) quic_transport_parameters (0x0039)
-\ttp := make([]byte, 0, 32)
+\t// 8) quic_transport_parameters (0x0039)
+\ttp := make([]byte, 0, 56)
 \ttp = append(tp, 0x01, 0x02, 0x67, 0x10)                   // max_idle_timeout = 10000ms
+\ttp = append(tp, 0x03, 0x02, 0x45, 0xc0)                   // max_udp_payload_size = 1472
 \ttp = append(tp, 0x04, 0x04, 0x80, 0x10, 0x00, 0x00)       // initial_max_data = 1MB
 \ttp = append(tp, 0x05, 0x04, 0x80, 0x08, 0x00, 0x00)       // initial_max_stream_data_bidi_local = 512KB
+\ttp = append(tp, 0x06, 0x04, 0x80, 0x08, 0x00, 0x00)       // initial_max_stream_data_bidi_remote = 512KB
+\ttp = append(tp, 0x07, 0x04, 0x80, 0x08, 0x00, 0x00)       // initial_max_stream_data_uni = 512KB
 \ttp = append(tp, 0x08, 0x02, 0x40, 0x64)                   // initial_max_streams_bidi = 100
+\ttp = append(tp, 0x09, 0x02, 0x40, 0x64)                   // initial_max_streams_uni = 100
+\ttp = append(tp, 0x0e, 0x01, 0x04)                         // active_connection_id_limit = 4
 \ttp = append(tp, 0x0f, byte(len(scid)))                    // initial_source_connection_id
 \ttp = append(tp, scid...)
 \texts = append(exts, 0x00, 0x39, byte(len(tp)>>8), byte(len(tp)))
@@ -1065,8 +1076,11 @@ func buildQUICTLSClientHello(scid []byte) []byte {
 }
 
 func buildQUICShortPacket() []byte {
-\t// [WG-OBFS-V5.9.5] 打破 WireGuard 100% 长度模16特征，仅生成 len%16 != 0 的随机长度 QUIC 1-RTT 短包头
-\tsize := 53 + mrand.IntN(347)
+\t// [WG-OBFS-V5.9.28] 模拟真实 QUIC 1-RTT 双模态包长熵(75% ACK/控制短包 + 25% 中型数据帧)，且严格确保 len%16 != 0
+\tsize := 53 + mrand.IntN(247)
+\tif mrand.IntN(4) == 0 {
+\t\tsize = 401 + mrand.IntN(599)
+\t}
 \tif size%16 == 0 {
 \t\tsize += 1 + mrand.IntN(15)
 \t}
@@ -1077,9 +1091,10 @@ func buildQUICShortPacket() []byte {
 }
 
 func buildQUICInitialPacket() []byte {
-\t// [WG-OBFS-V5.9.5] 按 RFC 9001 固定盐实时派生 Initial 密钥，构造可真解密 TLS 1.3 ClientHello 的 QUIC v1 Initial
-\tsize := 1200 + mrand.IntN(61)
-\tdcidLen := 8 + mrand.IntN(9)
+\t// [WG-OBFS-V5.9.28] 按 RFC 9001 固定盐实时派生 Initial 密钥，标准 8/12/16B DCID，构造真实加密 HTTP/3 QUIC v1 Initial
+\tsize := 1200 + mrand.IntN(65)
+\tdcidLens := [...]int{8, 12, 16}
+\tdcidLen := dcidLens[mrand.IntN(len(dcidLens))]
 \tscidLen := 0
 \tif mrand.IntN(2) == 1 {
 \t\tscidLen = 8
