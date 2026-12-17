@@ -1,6 +1,6 @@
 # 仓库模块导诊图（供 AI 快速定位，改代码前必读）
 - patch.py：总入口、版本号 PATCH_VERSION、功能总开关
-- patches/warp_suite.py：WARP/WireGuard 主逻辑（bind.go 断流自愈/换口/退避/影子端口/主口首包 QUIC+CPS 前置伪装、小包抖动对冲防顿挫、netstack.go DNS对冲与SWR缓存、KeepAlive、gVisor LFN 16MB窗口、PR #7372）
+- patches/warp_suite.py：WARP/WireGuard 主逻辑（bind.go 断流自愈/换口/退避/影子端口/无FinalMask时主口首包 QUIC+CPS 前置伪装/Wave2新时间戳重握、小包抖动对冲防顿挫、netstack.go DNS对冲与SWR缓存、KeepAlive、gVisor LFN 16MB窗口、PR #7372）
 - patches/files/wg_device/fast_rekey.go：WireGuard 快速重握、下行认证丢包率统计
 - patches/files/proxy_wireguard/：WireGuard 独立组件（cps_decoy.go 诱饵、ewma_health.go 健康度、route_watch_*.go Windows切网监听、zz_warp_v5914_test.go 单测）
 - patches/tcp_lightweight.py + patches/files/proxy_tun/zz_warp_speed_test.go：内置轻量 TCP 栈测速/视频吞吐、漫游唤醒卡死连接

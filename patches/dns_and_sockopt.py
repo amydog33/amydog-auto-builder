@@ -98,8 +98,8 @@ def patch_dns_and_wg_domain_v585():
     if os.path.exists(wg_client_path):
         with open(wg_client_path, "r", encoding="utf-8") as f:
             ccode = f.read()
-        if "[WG-CLIENT-V5.9.5]" in ccode:
-            print(f"  ✔ [WARP/Client-V5.9.5] {wg_client_path} 已包含 V5.9.5 完整补丁 (幂等跳过)")
+        if "[WG-CLIENT-V5.9.25]" in ccode:
+            print(f"  ✔ [WARP/Client-V5.9.25] {wg_client_path} 已包含 V5.9.25 完整补丁 (幂等跳过)")
         else:
             old_proc = "// Process implements proxy.Outbound.Process.\nfunc (h *Handler) Process("
             new_proc = (
@@ -129,6 +129,8 @@ def patch_dns_and_wg_domain_v585():
             new_udp_dial = '\t\tconn, err := h.tnet.DialContext(ctx, "udp", ob.Target.NetAddr()) // [WG-CLIENT-V5.9.7]'
             old_setctx = "\th.bind.SetCtx(ctx)"
             new_setctx = "\th.bind.SetCtx(context.WithoutCancel(ctx)) // [WG-CLIENT-V5.9.5] 防止单条请求取消污染共享 bind 生命周期"
+            old_reserved = "\tbind.reserved = conf.Reserved"
+            new_reserved = "\tbind.reserved = conf.Reserved\n\tbind.SetFinalMask(streamSettings.FinalMask != nil) // [WG-CLIENT-V5.9.25] 同步外层 FinalMask 状态"
             old_pcc = (
                 "func (c *PacketCounterConnection) WriteTo(p []byte, addr net.Addr) (n int, err error) {\n"
                 "\tn, err = c.PacketConn.WriteTo(p, addr)\n"
@@ -155,18 +157,24 @@ def patch_dns_and_wg_domain_v585():
                 + "\treturn nil\n"
                 + "}"
             )
-            if old_proc not in ccode or old_dial not in ccode or old_udp_dial not in ccode or old_setctx not in ccode or old_pcc not in ccode:
-                raise RuntimeError(f"❌ [WARP/Client-V5.9.5] 未能在 {wg_client_path} 匹配锚点")
-            ccode = (
-                ccode.replace(old_proc, new_proc, 1)
-                .replace(old_dial, new_dial, 1)
-                .replace(old_udp_dial, new_udp_dial, 1)
-                .replace(old_setctx, new_setctx, 1)
-                .replace(old_pcc, new_pcc, 1)
-            )
+            if "[WG-CLIENT-V5.9.5]" in ccode:
+                if old_reserved not in ccode:
+                    raise RuntimeError(f"❌ [WARP/Client-V5.9.25] 未能在 {wg_client_path} 匹配 bind.reserved 锚点")
+                ccode = ccode.replace(old_reserved, new_reserved, 1)
+            else:
+                if old_proc not in ccode or old_dial not in ccode or old_udp_dial not in ccode or old_setctx not in ccode or old_reserved not in ccode or old_pcc not in ccode:
+                    raise RuntimeError(f"❌ [WARP/Client-V5.9.25] 未能在 {wg_client_path} 匹配锚点")
+                ccode = (
+                    ccode.replace(old_proc, new_proc, 1)
+                    .replace(old_dial, new_dial, 1)
+                    .replace(old_udp_dial, new_udp_dial, 1)
+                    .replace(old_setctx, new_setctx, 1)
+                    .replace(old_reserved, new_reserved, 1)
+                    .replace(old_pcc, new_pcc, 1)
+                )
             with open(wg_client_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(ccode)
-            print(f"  ✔ [WARP/Client-V5.9.5] 已为 {wg_client_path} 启用 PreserveTargetDomain、bind.ctx 隔离与 4MB UDP Buffer 透传")
+            print(f"  ✔ [WARP/Client-V5.9.25] 已为 {wg_client_path} 启用 PreserveTargetDomain、bind.ctx 隔离、FinalMask 同步与 4MB UDP Buffer 透传")
 
     # C) app/proxyman/outbound/handler.go: 仅对实现 PreserveTargetDomain() 的 WireGuard TCP 跳过单 IP 随机预解析
     ob_path = os.path.join("app", "proxyman", "outbound", "handler.go")

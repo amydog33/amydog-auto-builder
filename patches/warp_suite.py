@@ -239,6 +239,7 @@ def patch_warp_suite(
                         "\thealDevice         *wgdevice.Device\n"
                         "\tewmaHealth         ewmaHealthTracker\n"
                         "\tconnRef            atomic.Pointer[wgConnRef]\n"
+                        "\thasFinalMask       bool\n"
                         "\tnextNoiseAtNano    atomic.Int64\n"
                         "\thsStreak           int\n"
                         "\thsGen              uint64\n"
@@ -346,7 +347,7 @@ def patch_warp_suite(
 \tb.dupBurstWinStart = time.Time{}
 \tb.dupBurstPkts = 0
 \tb.dupBulkUntil = time.Time{}
-\tb.connRef.Store(&wgConnRef{pc: c, chained: isWGChainedConn(c)})
+\tb.connRef.Store(&wgConnRef{pc: c, chained: isWGChainedConn(c), finalMask: b.hasFinalMask})
 \tb.nextNoiseAtNano.Store(0)
 \tb.portRotateAt = time.Now().Add(time.Duration(720+mrand.IntN(241)) * time.Second)
 \tshadowCh := make(chan wgShadowReply, 4)
@@ -810,9 +811,20 @@ func (b *bind) SetWGDevice(d *wgdevice.Device) {
 \tb.mu.Unlock()
 }
 
+// [WG-FINALMASK-V5.9.25] 标记当前 WireGuard 节点是否启用了外层 FinalMask；启用时不叠加假 QUIC/CPS 诱饵与重复影子连接
+func (b *bind) SetFinalMask(enabled bool) {
+\tb.mu.Lock()
+\tb.hasFinalMask = enabled
+\tif ref := b.connRef.Load(); ref != nil {
+\t\tb.connRef.Store(&wgConnRef{pc: ref.pc, chained: ref.chained, finalMask: enabled})
+\t}
+\tb.mu.Unlock()
+}
+
 type wgConnRef struct {
-\tpc      net.PacketConn
-\tchained bool
+\tpc        net.PacketConn
+\tchained   bool
+\tfinalMask bool
 }
 
 func (b *bind) parseWGAddrEndpoint(addr net.Addr) conn.Endpoint {
@@ -1179,7 +1191,7 @@ func (b *bind) swapLocalUDP(ctx context.Context, logMsg string, notifyRoam bool)
 \t\toldConn := b.PacketConn
 \t\ttuneWGUDPBuf(newConn)
 \t\tb.PacketConn = newConn
-\t\tb.connRef.Store(&wgConnRef{pc: newConn, chained: isWGChainedConn(newConn)})
+\t\tb.connRef.Store(&wgConnRef{pc: newConn, chained: isWGChainedConn(newConn), finalMask: b.hasFinalMask})
 \t\tb.portFresh = true
 \t\tb.payloadRxSinceReb = 0
 \t\tnowRot := time.Now()
@@ -1389,7 +1401,7 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t\t\t_ = sc.SetReadDeadline(time.Time{})
 \t\t\toldConn := b.PacketConn
 \t\t\tb.PacketConn = sc
-\t\t\tb.connRef.Store(&wgConnRef{pc: sc, chained: isWGChainedConn(sc)})
+\t\t\tb.connRef.Store(&wgConnRef{pc: sc, chained: isWGChainedConn(sc), finalMask: b.hasFinalMask})
 \t\t\tb.portFresh = false
 \t\t\tb.payloadRxSinceReb = 0
 \t\t\tb.lastRebind = nowWin
@@ -1433,7 +1445,25 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t}
 }
 
-func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startAt time.Time, primaryFirst bool, closeCh chan struct{}) {
+func (b *bind) canWave2FreshHandshake(gen uint64) (*wgdevice.Device, bool) {
+\tb.mu.Lock()
+\tdefer b.mu.Unlock()
+\tif b.PacketConn == nil || b.hsGen != gen || b.hsAckedGen >= gen || b.hasFinalMask {
+\t\treturn nil, false
+\t}
+\tif !wgEnableRebind || b.healDevice == nil || b.hsStreak != 1 {
+\t\treturn nil, false
+\t}
+\tif !b.backoffUntil.IsZero() && time.Now().Before(b.backoffUntil) {
+\t\treturn nil, false
+\t}
+\tif !b.lastRebind.IsZero() && time.Since(b.lastRebind) < 4*time.Second {
+\t\treturn nil, false
+\t}
+\treturn b.healDevice, true
+}
+
+func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startAt time.Time, primaryFirst bool, hasFinalMask bool, closeCh chan struct{}) {
 \tsleepOrStop := func(d time.Duration) bool {
 \t\tt := time.NewTimer(d)
 \t\tdefer t.Stop()
@@ -1456,12 +1486,20 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \tif _, ok := b.isHSActive(gen); !ok {
 \t\treturn
 \t}
-\tif wgEnableRebind {
+\tif wgEnableRebind && !hasFinalMask {
 \t\tgo b.wgShadowProbe(gen, pkt, addr, startAt, closeCh)
 \t}
 
-\t// Wave 2 (~1.85s~2.15s)：仅当主口与影子口均彻底丢包无回包时，主口补发 1 份兜底
-\tif !sleepOrStop(1200 * time.Millisecond) {
+\t// Wave 2：主口与影子口均无 Type 2 时，优先触发带新 TAI64N 时间戳的重握+换口（防下行丢包引发服务端重放拒绝），否则补发兜底
+\twave2Wait := 1200 * time.Millisecond
+\tif wgEnableRebind && !hasFinalMask {
+\t\twave2Wait = 1850 * time.Millisecond
+\t}
+\tif !sleepOrStop(wave2Wait) {
+\t\treturn
+\t}
+\tif dev, ok := b.canWave2FreshHandshake(gen); ok {
+\t\twgdevice.ForceHandshakeAfterBackoff(dev)
 \t\treturn
 \t}
 \tif pc, ok := b.isHSActive(gen); ok {
@@ -1470,17 +1508,20 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 }
 
 func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, error) {
+\thasFinalMask := false
 \tif ref := b.connRef.Load(); ref != nil && ref.pc != nil {
 \t\tc = ref.pc
 \t\tif ref.chained {
 \t\t\treturn c.WriteTo(p, addr)
 \t\t}
+\t\thasFinalMask = ref.finalMask
 \t} else {
 \t\tb.mu.Lock()
 \t\tif b.PacketConn != nil {
 \t\t\tc = b.PacketConn
 \t\t}
 \t\tchained := isWGChainedConn(c)
+\t\thasFinalMask = b.hasFinalMask
 \t\tb.mu.Unlock()
 \t\tif chained {
 \t\t\treturn c.WriteTo(p, addr)
@@ -1488,7 +1529,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t}
 \t// [WG-BIND-V5.9.14] 大多数 Type 4 载荷 (>32B) 直接无锁发送，仅 noise 到期窗口进锁
 \tif len(p) > 32 && p[0] == 4 {
-\t\tif wgEnableObfs {
+\t\tif wgEnableObfs && !hasFinalMask {
 \t\t\tnowNano := time.Now().UnixNano()
 \t\t\tnextNano := b.nextNoiseAtNano.Load()
 \t\t\tif nextNano == 0 || nowNano >= nextNano {
@@ -1501,7 +1542,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t}
 \t\treturn wn, werr
 \t}
-\t// Type 1 握手包（此时 reserved 已由 Send 写入）：主口首包 QUIC+CPS 前置伪装 + 3 波次双口竞速
+\t// Type 1 握手包（此时 reserved 已由 Send 写入）：无 FinalMask 时主口首包 QUIC+CPS 前置伪装 + 3 波次双口竞速；有 FinalMask 时尊重外层伪装不叠加假包
 \tif len(p) == 148 && p[0] == 1 {
 \t\tpktCopy := make([]byte, len(p))
 \t\tcopy(pktCopy, p)
@@ -1513,7 +1554,8 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\tfromDataHeal := !b.lastHealAt.IsZero() && now.Sub(b.lastHealAt) < 2*time.Second && b.hsStreak <= 1
 \t\tb.hsFromDataHeal = fromDataHeal
 \t\tlinkHealthy := !b.lastRxAt.IsZero() && now.Sub(b.lastRxAt) < 150*time.Second && !b.hsAfterRebind && !fromDataHeal && b.hsStreak <= 1
-\t\tneedPreDecoy := wgEnableJunk && (b.portFresh || b.hsStreak >= 2 || b.lastRxAt.IsZero() || now.Sub(b.lastRxAt) >= 35*time.Second)
+\t\thasFinalMask = hasFinalMask || b.hasFinalMask
+\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && (b.portFresh || b.hsStreak >= 2 || b.lastRxAt.IsZero() || now.Sub(b.lastRxAt) >= 35*time.Second)
 \t\tb.portFresh = false
 \t\t// 握手启动瞬间清零数据面无回包计时，防止竞速期间误撞
 \t\tb.txUnacked = 0
@@ -1541,9 +1583,9 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t}
 \t\tn, err := c.WriteTo(p, addr)
 \t\tif err == nil && closeCh != nil {
-\t\t\tgo b.adaptiveWGHandshake(myGen, pktCopy, addr, now, linkHealthy, closeCh)
+\t\t\tgo b.adaptiveWGHandshake(myGen, pktCopy, addr, now, linkHealthy, hasFinalMask, closeCh)
 \t\t}
-\t\tif err == nil && (wgEnableObfs || wgEnableJunk) && addr != nil {
+\t\tif err == nil && (wgEnableObfs || wgEnableJunk) && !hasFinalMask && addr != nil {
 \t\t\tb.scheduleWGDelayedPacket(time.Duration(1+mrand.IntN(6))*time.Millisecond, addr, closeCh, buildQUICShortPacket)
 \t\t}
 \t\treturn n, err
@@ -1557,6 +1599,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\tcloseCh := b.closeCh
 \t\tinBackoff := !b.backoffUntil.IsZero() && time.Now().Before(b.backoffUntil)
 \t\trecentRebind := (!b.lastRebind.IsZero() && time.Since(b.lastRebind) < 5*time.Second) || (!b.hsStartAt.IsZero() && time.Since(b.hsStartAt) < 5*time.Second)
+\t\thasFinalMask = hasFinalMask || b.hasFinalMask
 \t\tb.mu.Unlock()
 \t\tif wgEnableObfs && len(p) == 32 {
 \t\t\tif inBackoff {
@@ -1570,11 +1613,11 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t\t\treturn len(p), nil
 \t\t\t}
 \t\t}
-\t\tif wgEnableObfs {
+\t\tif wgEnableObfs && !hasFinalMask {
 \t\t\tb.maybeSendWGNoise(addr)
 \t\t}
 \t\tn, err := c.WriteTo(p, addr)
-\t\tif err == nil && wgEnableObfs && len(p) == 32 && recentRebind && addr != nil {
+\t\tif err == nil && wgEnableObfs && !hasFinalMask && len(p) == 32 && recentRebind && addr != nil {
 \t\t\tb.scheduleWGDelayedPacket(time.Duration(2+mrand.IntN(8))*time.Millisecond, addr, closeCh, buildQUICShortPacket)
 \t\t}
 \t\treturn n, err
