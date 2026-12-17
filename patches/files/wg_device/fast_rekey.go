@@ -93,20 +93,21 @@ func ForceHandshakeAfterBackoff(target *Device) bool {
 }
 
 type wgRxLossState struct {
-	dev        *Device
-	nextBase   uint64
-	curActive  bool
-	curStart   time.Time
-	curBase    uint64
-	curMax     uint64
-	curRx      uint64
-	hasPrev    bool
-	prevBase   uint64
-	prevMax    uint64
-	prevRx     uint64
-	prevMissed uint64
-	prevAt     time.Time
-	lastAuthAt time.Time
+	dev          *Device
+	nextBase     uint64
+	curActive    bool
+	curStart     time.Time
+	curBase      uint64
+	curMax       uint64
+	curRx        uint64
+	hasPrev      bool
+	prevConsumed bool
+	prevBase     uint64
+	prevMax      uint64
+	prevRx       uint64
+	prevMissed   uint64
+	prevAt       time.Time
+	lastAuthAt   time.Time
 }
 
 var (
@@ -165,13 +166,14 @@ func RecordAuthenticatedRx(d *Device, kp *Keypair, counter uint64) {
 		st.curRx++
 	}
 	if now.Sub(st.curStart) >= 2500*time.Millisecond {
-		if st.curRx >= 4 && st.curMax >= st.curBase {
+		if st.curRx >= 8 && st.curMax >= st.curBase {
 			exp := st.curMax - st.curBase + 1
 			miss := uint64(0)
 			if exp > st.curRx {
 				miss = exp - st.curRx
 			}
 			st.hasPrev = true
+			st.prevConsumed = false
 			st.prevBase = st.curBase
 			st.prevMax = st.curMax
 			st.prevRx = st.curRx
@@ -179,6 +181,7 @@ func RecordAuthenticatedRx(d *Device, kp *Keypair, counter uint64) {
 			st.prevAt = now
 		} else {
 			st.hasPrev = false
+			st.prevConsumed = false
 		}
 		st.nextBase = st.curMax + 1
 		st.curActive = false
@@ -187,7 +190,7 @@ func RecordAuthenticatedRx(d *Device, kp *Keypair, counter uint64) {
 	}
 }
 
-// GetRxLossSnapshot 按指定 Device 隔离统计最近 2.5s~6s 认证后下行缺包率
+// GetRxLossSnapshot 按指定 Device 隔离统计最近已闭合 2.5s 窗口的认证后下行缺包率（每窗仅消费一次，杜绝单次突发重复累计误判）
 func GetRxLossSnapshot(target *Device) (rx uint64, missed uint64, lossPct int, fresh bool) {
 	if target != nil && target.isClosed() {
 		return 0, 0, 0, false
@@ -204,17 +207,10 @@ func GetRxLossSnapshot(target *Device) (rx uint64, missed uint64, lossPct int, f
 		if target != nil && st.dev != target {
 			continue
 		}
-		if st.hasPrev && now.Sub(st.prevAt) <= 6*time.Second && (st.prevRx+st.prevMissed) > 0 {
+		if st.hasPrev && !st.prevConsumed && now.Sub(st.prevAt) <= 6*time.Second && (st.prevRx+st.prevMissed) > 0 {
 			totRx += st.prevRx
 			totMissed += st.prevMissed
-		} else if st.curActive && st.curRx >= 10 && !st.curStart.IsZero() && now.Sub(st.curStart) >= 2200*time.Millisecond && st.curMax >= st.curBase {
-			exp := st.curMax - st.curBase + 1
-			miss := uint64(0)
-			if exp > st.curRx {
-				miss = exp - st.curRx
-			}
-			totRx += st.curRx
-			totMissed += miss
+			st.prevConsumed = true
 		}
 	}
 	if totRx+totMissed > 0 {

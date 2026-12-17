@@ -597,17 +597,17 @@ def patch_warp_suite(
 \t\t\t\tb.trickleRx = 0
 \t\t\t\tb.trickleBadHits = 0
 \t\t\t} else {
-\t\t\t\t// 1) [V5.9.6] 仅以真实 Type4 载荷回包判定活跃，3.5s/14包克制识别断流，首轮先试同口握手再换口
+\t\t\t\t// 1) [V5.9.21] 链式抗抖防误杀：真活跃链路容忍晚高峰 4.5s/20包 乱序缓冲，避免因单次微突发丢包强行换口打断链式长连接
 \t\t\t\trecentRx := !b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) <= 15*time.Second
-\t\t\t\tgapLimit := 2800 * time.Millisecond
-\t\t\t\tstaleLimit := 5500 * time.Millisecond
-\t\t\t\tpktNeed := 12
-\t\t\t\tdurNeed := 3200 * time.Millisecond
+\t\t\t\tgapLimit := 3200 * time.Millisecond
+\t\t\t\tstaleLimit := 6000 * time.Millisecond
+\t\t\t\tpktNeed := 16
+\t\t\t\tdurNeed := 3800 * time.Millisecond
 \t\t\t\tif recentRx {
-\t\t\t\t\tgapLimit = 3500 * time.Millisecond
-\t\t\t\t\tstaleLimit = 6000 * time.Millisecond
-\t\t\t\t\tpktNeed = 14
-\t\t\t\t\tdurNeed = 3500 * time.Millisecond
+\t\t\t\t\tgapLimit = 4200 * time.Millisecond
+\t\t\t\t\tstaleLimit = 7000 * time.Millisecond
+\t\t\t\t\tpktNeed = 20
+\t\t\t\t\tdurNeed = 4500 * time.Millisecond
 \t\t\t\t}
 \t\t\t\tidleGap := !b.lastTxDataAt.IsZero() && now.Sub(b.lastTxDataAt) > gapLimit
 \t\t\t\tif idleGap {
@@ -625,11 +625,11 @@ def patch_warp_suite(
 \t\t\t\tif b.healFalseStreak > 0 && !b.lastHealAt.IsZero() && now.Sub(b.lastHealAt) >= 300*time.Second {
 \t\t\t\t\tb.healFalseStreak = 0
 \t\t\t\t}
-\t\t\t\thealCooldown := 25 * time.Second
+\t\t\t\thealCooldown := 35 * time.Second
 \t\t\t\tif b.healFalseStreak == 1 {
-\t\t\t\t\thealCooldown = 60 * time.Second
+\t\t\t\t\thealCooldown = 75 * time.Second
 \t\t\t\t} else if b.healFalseStreak >= 2 {
-\t\t\t\t\thealCooldown = 120 * time.Second
+\t\t\t\t\thealCooldown = 150 * time.Second
 \t\t\t\t}
 \t\t\t\tif b.txUnacked >= pktNeed && !b.firstUnackedAt.IsZero() &&
 \t\t\t\t\tnow.Sub(b.firstUnackedAt) >= durNeed &&
@@ -643,15 +643,15 @@ def patch_warp_suite(
 \t\t\t\t\tb.trickleRx = 0
 \t\t\t\t\tb.trickleBadHits = 0
 \t\t\t\t\tneedDataHeal = true
-\t\t\t\t\tif (b.healFalseStreak >= 1 || b.payloadRxSinceReb == 0) && (b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= healCooldown-2*time.Second) {
+\t\t\t\t\tif (b.healFalseStreak >= 2 || b.payloadRxSinceReb == 0) && (b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= healCooldown-2*time.Second) {
 \t\t\t\t\t\tb.trickleHealAt = now
 \t\t\t\t\t\tisTrickleTrigger = true
 \t\t\t\t\t\thealLog = "[WG-DATA-HEAL] repeated silent drop, switching to fresh UDP port"
 \t\t\t\t\t} else {
-\t\t\t\t\t\thealLog = "[WG-DATA-HEAL] 3.5s silent drop detected, testing same-port fast handshake"
+\t\t\t\t\t\thealLog = "[WG-DATA-HEAL] 4.5s silent drop detected, testing same-port fast handshake"
 \t\t\t\t\t}
 \t\t\t\t} else {
-\t\t\t\t\t// 2) [V5.9.15] BoringTun 认证下行真实缺包率 + 渗漏检测 ([WG-TRICKLE-HEAL])：仅真黑洞/极端渗漏连续两窗确认才换口
+\t\t\t\t\t// 2) [V5.9.21] BoringTun 认证下行真实缺包率 + 渗漏检测 ([WG-TRICKLE-HEAL])：连续 3 个独立窗口 (~7.5s) 持续严重黑洞才换口，彻底消除单次突发误杀链式连接
 \t\t\t\t\tif b.trickleWinStart.IsZero() || now.Sub(b.trickleWinStart) > 4500*time.Millisecond {
 \t\t\t\t\t\tb.trickleWinStart = now
 \t\t\t\t\t\tb.trickleTx = 0
@@ -662,24 +662,23 @@ def patch_warp_suite(
 \t\t\t\t\t\twTx := b.trickleTx
 \t\t\t\t\t\twRx := b.trickleRx
 \t\t\t\t\t\tbtRx, btMissed, btLossPct, btFresh := wgdevice.GetRxLossSnapshot(healDevice)
-\t\t\t\t\t\t// 若 BoringTun 认证序号显示下行健康 (<25% 缺包且有 >=6 个连续认证回包)，说明是正常全速上传而非断流，禁止误判！
-\t\t\t\t\t\tuploadHealthy := btFresh && btRx >= 6 && btLossPct < 25
-\t\t\t\t\t\tsevereAuthDrop := btFresh && (btRx+btMissed) >= 30 && ((btLossPct >= 75 && btRx < 20) || btLossPct >= 85)
-\t\t\t\t\t\tratioTrickle := !uploadHealthy && !(btFresh && btRx >= 20 && btLossPct < 75) && wRx >= 1 && ((wTx >= 18 && wRx*10 < wTx) || (wTx >= 10 && wRx == 1))
+\t\t\t\t\t\tuploadHealthy := btFresh && btRx >= 6 && btLossPct < 35
+\t\t\t\t\t\tsevereAuthDrop := btFresh && (btRx+btMissed) >= 60 && ((btLossPct >= 88 && btRx < 16) || btLossPct >= 93)
+\t\t\t\t\t\tratioTrickle := !uploadHealthy && !(btFresh && btRx >= 12 && btLossPct < 88) && wRx >= 1 && ((wTx >= 24 && wRx*12 < wTx) || (wTx >= 12 && wRx == 1))
 \t\t\t\t\t\tif severeAuthDrop || ratioTrickle {
 \t\t\t\t\t\t\tb.trickleBadHits++
-\t\t\t\t\t\t} else {
+\t\t\t\t\t\t} else if btFresh || wRx >= 2 {
 \t\t\t\t\t\t\tb.trickleBadHits = 0
 \t\t\t\t\t\t}
-\t\t\t\t\t\ttrickleCooldown := 30 * time.Second
+\t\t\t\t\t\ttrickleCooldown := 60 * time.Second
 \t\t\t\t\t\tif b.trickleStreak == 1 {
-\t\t\t\t\t\t\ttrickleCooldown = 60 * time.Second
-\t\t\t\t\t\t} else if b.trickleStreak >= 2 {
 \t\t\t\t\t\t\ttrickleCooldown = 120 * time.Second
+\t\t\t\t\t\t} else if b.trickleStreak >= 2 {
+\t\t\t\t\t\t\ttrickleCooldown = 240 * time.Second
 \t\t\t\t\t\t}
-\t\t\t\t\t\tif b.trickleBadHits >= 2 && (severeAuthDrop || ratioTrickle) &&
+\t\t\t\t\t\tif b.trickleBadHits >= 3 && (severeAuthDrop || ratioTrickle) &&
 \t\t\t\t\t\t\t(b.lastTrickleHealAt.IsZero() || now.Sub(b.lastTrickleHealAt) >= trickleCooldown) &&
-\t\t\t\t\t\t\t(b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 15*time.Second) {
+\t\t\t\t\t\t\t(b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 25*time.Second) {
 \t\t\t\t\t\t\tb.lastTrickleHealAt = now
 \t\t\t\t\t\t\tb.lastHealAt = now
 \t\t\t\t\t\t\tb.trickleStreak++
@@ -1442,11 +1441,10 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \t\t}
 \t}
 
-\t// [V5.9.1 零密钥覆写] 彻底取消 RTT 内同包重复 Type1 (原 Wave0 45~75ms 会把 WARP/NAT64 新密钥顶坏)
-\t// 拉长影子口触发延时至 650ms (故障救活) / 950ms (健康 Rekey)，确保 265~350ms RTT 主口单发稳赢不抢跑
-\tshadowWait := 650 * time.Millisecond
+\t// [V5.9.21] 健康链路 120s Rekey 放宽主口等待至 1350ms，避免晚高峰 ~1s 抖动触发影子口无效换口打断链式长连接
+\tshadowWait := 700 * time.Millisecond
 \tif primaryFirst {
-\t\tshadowWait = 950 * time.Millisecond
+\t\tshadowWait = 1350 * time.Millisecond
 \t}
 \tif !sleepOrStop(shadowWait) {
 \t\treturn
