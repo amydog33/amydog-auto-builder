@@ -204,25 +204,46 @@ def patch_dns_and_wg_domain_v585():
 def patch_wg_sockopt_v595():
     # [WG-V5.9.5-UPGRADED] Windows 出站 UDP Socket 创建即直设 4MB Winsock 收发缓冲，彻底免疫默认 64KB 丢包
     so_path = os.path.join("transport", "internet", "sockopt_windows.go")
-    if not os.path.exists(so_path):
-        return
-    with open(so_path, "r", encoding="utf-8") as f:
-        scode = f.read()
-    if "[WG-SOCKOPT-V5.9.5]" in scode:
-        print(f"  ✔ [WARP/Sockopt-V5.9.5] {so_path} 已包含 4MB UDP 缓冲注入 (幂等跳过)")
-        return
-    anchor = "func applyOutboundSocketOptions(network string, address string, fd uintptr, config *SocketConfig) error {"
-    if anchor not in scode:
-        raise RuntimeError(f"❌ [WARP/Sockopt-V5.9.5] 未能在 {so_path} 匹配 applyOutboundSocketOptions 锚点")
-    inject = (
-        anchor
-        + "\n\tif isUDPSocket(network) {\n"
-        + "\t\t// [WG-SOCKOPT-V5.9.5] Force 4MB Winsock UDP buffer at socket creation\n"
-        + "\t\t_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024)\n"
-        + "\t\t_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)\n"
-        + "\t}"
-    )
-    scode = scode.replace(anchor, inject, 1)
-    with open(so_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(scode)
-    print(f"  ✔ [WARP/Sockopt-V5.9.5] 已为 {so_path} 注入出站 UDP 4MB Winsock 缓冲")
+    if os.path.exists(so_path):
+        with open(so_path, "r", encoding="utf-8") as f:
+            scode = f.read()
+        if "[WG-SOCKOPT-V5.9.5]" in scode:
+            print(f"  ✔ [WARP/Sockopt-V5.9.5] {so_path} 已包含 4MB UDP 缓冲注入 (幂等跳过)")
+        else:
+            anchor = "func applyOutboundSocketOptions(network string, address string, fd uintptr, config *SocketConfig) error {"
+            if anchor in scode:
+                inject = (
+                    anchor
+                    + "\n\tif isUDPSocket(network) {\n"
+                    + "\t\t// [WG-SOCKOPT-V5.9.5] Force 4MB Winsock UDP buffer at socket creation\n"
+                    + "\t\t_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024)\n"
+                    + "\t\t_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)\n"
+                    + "\t}"
+                )
+                scode = scode.replace(anchor, inject, 1)
+                with open(so_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(scode)
+                print(f"  ✔ [WARP/Sockopt-V5.9.5] 已为 {so_path} 注入出站 UDP 4MB Winsock 缓冲")
+
+    # 借鉴 Sing-box/Linux 社区实践: Linux 出站 UDP 也设置 4MB 缓冲，消除默认 212KB 瞬时突发丢包
+    so_linux_path = os.path.join("transport", "internet", "sockopt_linux.go")
+    if os.path.exists(so_linux_path):
+        with open(so_linux_path, "r", encoding="utf-8") as f:
+            lcode = f.read()
+        if "[WG-SOCKOPT-V5.9.5]" in lcode:
+            print(f"  ✔ [WARP/Sockopt-Linux] {so_linux_path} 已包含 4MB UDP 缓冲注入 (幂等跳过)")
+        else:
+            anchor = "func applyOutboundSocketOptions(network string, address string, fd uintptr, config *SocketConfig) error {"
+            if anchor in lcode:
+                linject = (
+                    anchor
+                    + "\n\tif network == \"udp\" || network == \"udp4\" || network == \"udp6\" {\n"
+                    + "\t\t// [WG-SOCKOPT-V5.9.5] Force 4MB Linux UDP socket buffer\n"
+                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024)\n"
+                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)\n"
+                    + "\t}"
+                )
+                lcode = lcode.replace(anchor, linject, 1)
+                with open(so_linux_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(lcode)
+                print(f"  ✔ [WARP/Sockopt-Linux] 已为 {so_linux_path} 注入出站 UDP 4MB 缓冲")

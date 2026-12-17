@@ -55,6 +55,12 @@ def patch_warp_suite(
                 tc_code, n1 = re.subn(r"\bInitialCwnd\s*=\s*\d+\b", "InitialCwnd = 48", tc_code)
                 patched_cwnd += n1
 
+                # 借鉴 sing-box / gVisor LFN: 扩充默认收发窗口与上限，消除长肥网络千兆吞吐瓶颈
+                tc_code, n_rbuf = re.subn(r"\bDefaultReceiveBufferSize\s*=\s*1\s*<<\s*20\b", "DefaultReceiveBufferSize = 2 << 20", tc_code)
+                tc_code, n_sbuf = re.subn(r"\bDefaultSendBufferSize\s*=\s*1\s*<<\s*20\b", "DefaultSendBufferSize = 2 << 20", tc_code)
+                tc_code, n_mbuf = re.subn(r"\bMaxBufferSize\s*=\s*4\s*<<\s*20\b", "MaxBufferSize = 16 << 20", tc_code)
+                patched_cc += n_rbuf + n_sbuf + n_mbuf
+
                 if fname == "cubic.go":
                     tc_code, n2 = re.subn(r"(\b[bB]eta\s*[:=]\s*)0\.\d+\b", r"\g<1>0.90", tc_code)
                     tc_code, n3 = re.subn(r"(\bC\s*[:=]\s*)0\.4\b", r"\g<1>0.65", tc_code)
@@ -1487,7 +1493,11 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t\t\tb.maybeSendWGNoise(addr)
 \t\t\t}
 \t\t}
-\t\treturn c.WriteTo(p, addr)
+\t\twn, werr := c.WriteTo(p, addr)
+\t\tif werr == nil {
+\t\t\tb.maybeScheduleSmallDup(p, addr)
+\t\t}
+\t\treturn wn, werr
 \t}
 \t// Type 1 握手包（此时 reserved 已由 Send 写入）：启动 3 波次双口竞速
 \tif len(p) == 148 && p[0] == 1 {
