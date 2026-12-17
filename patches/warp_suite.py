@@ -278,6 +278,9 @@ def patch_warp_suite(
                         "\tdupBurstWinStart   time.Time\n"
                         "\tdupBurstPkts       int\n"
                         "\tdupBulkUntil       time.Time\n"
+                        "\tdupBurstWinNano    atomic.Int64\n"
+                        "\tdupBurstPktsA      atomic.Int32\n"
+                        "\tdupBulkUntilNano   atomic.Int64\n"
                         "}",
                     ),
                     (
@@ -347,6 +350,9 @@ def patch_warp_suite(
 \tb.dupBurstWinStart = time.Time{}
 \tb.dupBurstPkts = 0
 \tb.dupBulkUntil = time.Time{}
+\tb.dupBurstWinNano.Store(0)
+\tb.dupBurstPktsA.Store(0)
+\tb.dupBulkUntilNano.Store(0)
 \tb.connRef.Store(&wgConnRef{pc: c, chained: isWGChainedConn(c), finalMask: b.hasFinalMask})
 \tb.nextNoiseAtNano.Store(0)
 \tb.portRotateAt = time.Now().Add(time.Duration(720+mrand.IntN(241)) * time.Second)
@@ -1232,11 +1238,15 @@ func (b *bind) wgDupWorker(ch <-chan wgDupItem, closeCh <-chan struct{}) {
 \t\t\t\tcase <-t.C:
 \t\t\t\t}
 \t\t\t}
-\t\t\tb.mu.Lock()
-\t\t\tpc := b.PacketConn
-\t\t\tmuted := !b.backoffUntil.IsZero() && time.Now().Before(b.backoffUntil)
-\t\t\tb.mu.Unlock()
-\t\t\tif pc != nil && !muted && item.addr != nil {
+\t\t\tvar pc net.PacketConn
+\t\t\tif ref := b.connRef.Load(); ref != nil && ref.pc != nil {
+\t\t\t\tpc = ref.pc
+\t\t\t} else {
+\t\t\t\tb.mu.Lock()
+\t\t\t\tpc = b.PacketConn
+\t\t\t\tb.mu.Unlock()
+\t\t\t}
+\t\t\tif pc != nil && item.addr != nil {
 \t\t\t\t_, _ = pc.WriteTo(item.data, item.addr)
 \t\t\t}
 \t\t}
@@ -1248,19 +1258,28 @@ func (b *bind) maybeScheduleSmallDup(p []byte, addr net.Addr) {
 \t\treturn
 \t}
 \tnow := time.Now()
+\tnowNano := now.UnixNano()
+\twinStart := b.dupBurstWinNano.Load()
+\tif winStart == 0 || nowNano-winStart > int64(150*time.Millisecond) {
+\t\tif b.dupBurstWinNano.CompareAndSwap(winStart, nowNano) {
+\t\t\tb.dupBurstPktsA.Store(1)
+\t\t} else {
+\t\t\tb.dupBurstPktsA.Add(1)
+\t\t}
+\t} else if b.dupBurstPktsA.Add(1) > 28 {
+\t\t// [V5.9.26] 无锁突发退让：大流量高速传输 (>28包/150ms) 零锁直接跳过
+\t\tb.dupBulkUntilNano.Store(now.Add(450 * time.Millisecond).UnixNano())
+\t}
+\tif len(p) < 64 || len(p) > wgDupSmallMaxLen {
+\t\treturn
+\t}
+\tif bulkUntil := b.dupBulkUntilNano.Load(); bulkUntil > 0 && nowNano < bulkUntil {
+\t\treturn
+\t}
+
 \tb.mu.Lock()
-\tif b.dupBurstWinStart.IsZero() || now.Sub(b.dupBurstWinStart) > 150*time.Millisecond {
-\t\tb.dupBurstWinStart = now
-\t\tb.dupBurstPkts = 0
-\t}
-\tb.dupBurstPkts++
-\t// [V5.9.0] 仅在真实大流量高速传输 (>28包/150ms ≈ 185+ pps) 时退让，放行网页并发 SYN/DNS/HTTP2
-\tif b.dupBurstPkts > 28 {
-\t\tb.dupBulkUntil = now.Add(450 * time.Millisecond)
-\t}
-\tisBulk := !b.dupBulkUntil.IsZero() && now.Before(b.dupBulkUntil)
 \thsInFlight := b.hsGen > b.hsAckedGen && !b.hsStartAt.IsZero() && now.Sub(b.hsStartAt) < 4800*time.Millisecond
-\tif isBulk || len(p) < 64 || len(p) > wgDupSmallMaxLen || b.dupCh == nil || hsInFlight || (!b.backoffUntil.IsZero() && now.Before(b.backoffUntil)) {
+\tif b.dupCh == nil || hsInFlight || (!b.backoffUntil.IsZero() && now.Before(b.backoffUntil)) {
 \t\tb.mu.Unlock()
 \t\treturn
 \t}
@@ -1338,27 +1357,12 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t\t\treturn
 \t\t}
 \t\t_, _ = sc.WriteTo(buildQUICInitialPacket(), addr)
-\t\tt := time.NewTimer(time.Duration(8+mrand.IntN(9)) * time.Millisecond)
+\t\tt := time.NewTimer(time.Duration(4+mrand.IntN(4)) * time.Millisecond)
 \t\tselect {
 \t\tcase <-closeCh:
 \t\t\tt.Stop()
 \t\t\treturn
 \t\tcase <-t.C:
-\t\t}
-\t\tif _, ok := b.isHSActive(gen); !ok {
-\t\t\treturn
-\t\t}
-\t\tdecoyPkt := BuildWGHandshakeCPSPacket()
-\t\tif len(decoyPkt) == 0 {
-\t\t\tdecoyPkt = buildQUICShortPacket()
-\t\t}
-\t\t_, _ = sc.WriteTo(decoyPkt, addr)
-\t\tt2 := time.NewTimer(time.Duration(5+mrand.IntN(7)) * time.Millisecond)
-\t\tselect {
-\t\tcase <-closeCh:
-\t\t\tt2.Stop()
-\t\t\treturn
-\t\tcase <-t2.C:
 \t\t}
 \t}
 
@@ -1555,7 +1559,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\tb.hsFromDataHeal = fromDataHeal
 \t\tlinkHealthy := !b.lastRxAt.IsZero() && now.Sub(b.lastRxAt) < 150*time.Second && !b.hsAfterRebind && !fromDataHeal && b.hsStreak <= 1
 \t\thasFinalMask = hasFinalMask || b.hasFinalMask
-\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && (b.portFresh || b.hsStreak >= 2 || b.lastRxAt.IsZero() || now.Sub(b.lastRxAt) >= 35*time.Second)
+\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && (b.portFresh || b.hsStreak >= 2 || b.lastRxAt.IsZero())
 \t\tb.portFresh = false
 \t\t// 握手启动瞬间清零数据面无回包计时，防止竞速期间误撞
 \t\tb.txUnacked = 0
@@ -1571,15 +1575,9 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t}
 \t\tb.mu.Unlock()
 \t\tif needPreDecoy && addr != nil {
-\t\t\t// [WG-WARP-ANTIBLOCK-V5.9.23] 借鉴 AmneziaWG 2.0 I1/CPS：全新/换口/长闲置首包先发 QUIC Initial + CPS 诱饵，避免五元组首个包 148B 0x01 直接撞墙
+\t\t\t// [WG-WARP-ANTIBLOCK-V5.9.26] 仅全新/死口发送合法 1200B+ RFC9001 QUIC Initial 前置诱饵+极短间隔，去掉畸形短包与长阻塞
 \t\t\t_, _ = c.WriteTo(buildQUICInitialPacket(), addr)
-\t\t\ttime.Sleep(time.Duration(7+mrand.IntN(8)) * time.Millisecond)
-\t\t\tdecoyPkt := BuildWGHandshakeCPSPacket()
-\t\t\tif len(decoyPkt) == 0 {
-\t\t\t\tdecoyPkt = buildQUICShortPacket()
-\t\t\t}
-\t\t\t_, _ = c.WriteTo(decoyPkt, addr)
-\t\t\ttime.Sleep(time.Duration(4+mrand.IntN(6)) * time.Millisecond)
+\t\t\ttime.Sleep(time.Duration(3+mrand.IntN(4)) * time.Millisecond)
 \t\t}
 \t\tn, err := c.WriteTo(p, addr)
 \t\tif err == nil && closeCh != nil {
@@ -1599,16 +1597,17 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\tcloseCh := b.closeCh
 \t\tinBackoff := !b.backoffUntil.IsZero() && time.Now().Before(b.backoffUntil)
 \t\trecentRebind := (!b.lastRebind.IsZero() && time.Since(b.lastRebind) < 5*time.Second) || (!b.hsStartAt.IsZero() && time.Since(b.hsStartAt) < 5*time.Second)
+\t\thasSession := !b.lastRxAt.IsZero()
 \t\thasFinalMask = hasFinalMask || b.hasFinalMask
 \t\tb.mu.Unlock()
 \t\tif wgEnableObfs && len(p) == 32 {
 \t\t\tif inBackoff {
 \t\t\t\treturn len(p), nil
 \t\t\t}
-\t\t\tif !recentRebind {
+\t\t\tif !hasFinalMask && hasSession && !recentRebind {
 \t\t\t\tpktCopy := make([]byte, len(p))
 \t\t\t\tcopy(pktCopy, p)
-\t\t\t\tjitter := time.Duration(mrand.IntN(801)) * time.Millisecond
+\t\t\t\tjitter := time.Duration(mrand.IntN(121)) * time.Millisecond
 \t\t\t\tb.scheduleWGDelayedPacket(jitter, addr, closeCh, func() []byte { return pktCopy })
 \t\t\t\treturn len(p), nil
 \t\t\t}
@@ -2340,13 +2339,13 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
             ns_changed = ns_changed or dns_code != ns_code
             ns_code = dns_code
 
-            if "[WG-TUNQ-PRIO-V5.9.0]" in ns_code:
-                print(f"  ✔ [WARP/NetstackQ] {ns_path} 已包含 V5.9.0 抗膨胀双优先级出口队列 (幂等跳过)")
+            if "[WG-TUNQ-PRIO-V5.9.26]" in ns_code:
+                print(f"  ✔ [WARP/NetstackQ] {ns_path} 已包含 V5.9.26 零乱序双优先级出口队列 (幂等跳过)")
             else:
                 q_repls = [
                     (
                         "const netTunQueue = 1024",
-                        "const netTunQueue = 512 // [WG-TUNQ-PRIO-V5.9.0] 降队列控膨胀 + 独立高优交互队列",
+                        "const netTunQueue = 1024 // [WG-TUNQ-PRIO-V5.9.26] 保留足额普通队列容积 + 严格零乱序高优队列",
                     ),
                     (
                         "\tpackets   chan *buf.Buffer\n",
@@ -2368,7 +2367,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t}\n"
                         "}",
                         "func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {\n"
-                        "\t// [WG-TUNQ-PRIO-V5.9.0] 严格优先放行 DNS/TCP-SYN/纯ACK，满载上传/下载时网页零排队延迟\n"
+                        "\t// [WG-TUNQ-PRIO-V5.9.26] 仅优先放行 DNS(53)/ICMP/TCP控制包，普通 UDP(如 Hysteria2 QUIC) 严格 FIFO 零乱序\n"
                         "\tselect {\n"
                         "\tcase packet := <-tun.priPackets:\n"
                         "\t\tsizes[0] = copy(buf[0][offset:], packet.Bytes())\n"
@@ -2398,18 +2397,24 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\tpacket.Release()\n"
                         "\t\treturn os.ErrClosed\n"
                         "\t}",
-                        "\t// 仅对 DNS/ICMP 小包或无载荷且非 FIN 的 TCP 控制包(SYN/纯ACK/RST)走高优队列，确保同流零乱序\n"
+                        "\t// 仅对 DNS(UDP:53)/ICMP 小包或无载荷非 FIN TCP 控制包走高优队列；严禁将普通 QUIC/UDP(如 Hysteria2) 小包插队导致同流乱序丢包\n"
                         "\tisPri := false\n"
                         "\tif len(header) >= 20 {\n"
                         "\t\tver := header[0] >> 4\n"
                         "\t\tif ver == 4 {\n"
                         "\t\t\tproto := header[9]\n"
+                        "\t\t\tihl := int(header[0]&0x0f) * 4\n"
                         "\t\t\tif proto == 6 && len(payload) == 0 {\n"
-                        "\t\t\t\tihl := int(header[0]&0x0f) * 4\n"
                         "\t\t\t\tif ihl >= 20 && len(header) >= ihl+14 && (header[ihl+13]&0x01) == 0 {\n"
                         "\t\t\t\t\tisPri = true\n"
                         "\t\t\t\t}\n"
-                        "\t\t\t} else if (proto == 17 || proto == 1) && len(header)+len(payload) <= 256 {\n"
+                        "\t\t\t} else if proto == 17 && ihl >= 20 && len(header) >= ihl+4 {\n"
+                        "\t\t\t\tsp := int(header[ihl])<<8 | int(header[ihl+1])\n"
+                        "\t\t\t\tdp := int(header[ihl+2])<<8 | int(header[ihl+3])\n"
+                        "\t\t\t\tif sp == 53 || dp == 53 {\n"
+                        "\t\t\t\t\tisPri = true\n"
+                        "\t\t\t\t}\n"
+                        "\t\t\t} else if proto == 1 && len(header)+len(payload) <= 256 {\n"
                         "\t\t\t\tisPri = true\n"
                         "\t\t\t}\n"
                         "\t\t} else if ver == 6 && len(header) >= 40 {\n"
@@ -2418,7 +2423,13 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\t\t\tif len(header) >= 54 && (header[53]&0x01) == 0 {\n"
                         "\t\t\t\t\tisPri = true\n"
                         "\t\t\t\t}\n"
-                        "\t\t\t} else if (proto == 17 || proto == 58) && len(header)+len(payload) <= 256 {\n"
+                        "\t\t\t} else if proto == 17 && len(header) >= 44 {\n"
+                        "\t\t\t\tsp := int(header[40])<<8 | int(header[41])\n"
+                        "\t\t\t\tdp := int(header[42])<<8 | int(header[43])\n"
+                        "\t\t\t\tif sp == 53 || dp == 53 {\n"
+                        "\t\t\t\t\tisPri = true\n"
+                        "\t\t\t\t}\n"
+                        "\t\t\t} else if proto == 58 && len(header)+len(payload) <= 256 {\n"
                         "\t\t\t\tisPri = true\n"
                         "\t\t\t}\n"
                         "\t\t}\n"
@@ -2443,7 +2454,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     for o, n in q_repls:
                         ns_code = ns_code.replace(o, n, 1)
                     ns_changed = True
-                    print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.0 抗膨胀双优先级出口队列 (512普通 + 256高优交互)")
+                    print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.26 零乱序双优先级出口队列 (1024普通FIFO + 256 DNS/ICMP/TCP控高优)")
                 else:
                     print(f"  ⚠ [WARP/NetstackQ] {ns_path} 双优先级队列锚点未全匹配，跳过")
             if ns_changed:

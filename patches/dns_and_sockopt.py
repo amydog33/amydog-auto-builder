@@ -213,8 +213,8 @@ def patch_dns_and_wg_domain_v585():
     if os.path.exists(dns_go_path):
         with open(dns_go_path, "r", encoding="utf-8") as f:
             dcode = f.read()
-        if "[DNS-ANTI-POISON-V5.9.20]" in dcode:
-            print(f"  ✔ [DNS/AntiPoison-V5.9.20] {dns_go_path} 已包含 DNS 去重与防投毒防泄漏补丁 (幂等跳过)")
+        if "[DNS-ANTI-POISON-V5.9.26]" in dcode:
+            print(f"  ✔ [DNS/AntiPoison-V5.9.26] {dns_go_path} 已包含 DNS 去重与防投毒防泄漏补丁 (幂等跳过)")
         else:
             old_sort = (
                 "func (s *DNS) sortClients(domain string) []*Client {\n"
@@ -267,7 +267,14 @@ def patch_dns_and_wg_domain_v585():
                 "func (s *DNS) sortClients(domain string) []*Client {\n"
                 "\tclients := make([]*Client, 0, len(s.clients))\n"
                 "\tclientUsed := make([]bool, len(s.clients))\n"
-                "\tnameUsed := make(map[string]bool) // [DNS-DEDUP-V5.9.20] 无 IP 过滤策略的同地址同策略 DNS 去重，消除多规则重复发包\n"
+                "\tnameUsed := make(map[string]bool) // [DNS-ANTI-POISON-V5.9.26] 无 IP 过滤同地址同属性 DNS 去重 (不以 per-rule policyID 区分)，消除多规则重复发包\n"
+                "\tdnsDedupKey := func(c *Client) string {\n"
+                '\t\tipOptKey := "nil"\n'
+                "\t\tif c.ipOption != nil {\n"
+                '\t\t\tipOptKey = fmt.Sprintf("%t/%t/%t", c.ipOption.IPv4Enable, c.ipOption.IPv6Enable, c.ipOption.FakeEnable)\n'
+                "\t\t}\n"
+                '\t\treturn fmt.Sprintf("%s#%s#%t#%t#%s", c.Name(), c.tag, c.finalQuery, c.checkSystem, ipOptKey)\n'
+                "\t}\n"
                 "\tclientNames := make([]string, 0, len(s.clients))\n"
                 "\tdomainRules := []string{}\n\n"
                 "\t// Priority domain matching\n"
@@ -284,7 +291,7 @@ def patch_dns_and_wg_domain_v585():
                 "\t\t\tdomainRule := info.domainRule\n"
                 '\t\t\tdomainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, info.clientIdx))\n'
                 "\t\t\tunfiltered := client.expectedIPs == nil && client.unexpectedIPs == nil\n"
-                '\t\t\tdedupKey := fmt.Sprintf("%s#%d#%s", client.Name(), client.policyID, client.tag)\n'
+                "\t\t\tdedupKey := dnsDedupKey(client)\n"
                 "\t\t\tif clientUsed[info.clientIdx] || (unfiltered && nameUsed[dedupKey]) {\n"
                 "\t\t\t\tcontinue\n"
                 "\t\t\t}\n"
@@ -307,7 +314,7 @@ def patch_dns_and_wg_domain_v585():
                 "\t\t// Default round-robin query\n"
                 "\t\tfor idx, client := range s.clients {\n"
                 "\t\t\tunfiltered := client.expectedIPs == nil && client.unexpectedIPs == nil\n"
-                '\t\t\tdedupKey := fmt.Sprintf("%s#%d#%s", client.Name(), client.policyID, client.tag)\n'
+                "\t\t\tdedupKey := dnsDedupKey(client)\n"
                 "\t\t\tif clientUsed[idx] || (unfiltered && nameUsed[dedupKey]) || client.skipFallback {\n"
                 "\t\t\t\tcontinue\n"
                 "\t\t\t}\n"
@@ -325,11 +332,11 @@ def patch_dns_and_wg_domain_v585():
                 "\t}"
             )
             if old_sort not in dcode:
-                raise RuntimeError(f"❌ [DNS/AntiPoison-V5.9.20] 未能在 {dns_go_path} 匹配 sortClients 锚点")
+                raise RuntimeError(f"❌ [DNS/AntiPoison-V5.9.26] 未能在 {dns_go_path} 匹配 sortClients 锚点")
             dcode = dcode.replace(old_sort, new_sort, 1)
             with open(dns_go_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(dcode)
-            print(f"  ✔ [DNS/AntiPoison-V5.9.20] 已为 {dns_go_path} 注入 DNS 去重与防投毒防泄漏补丁")
+            print(f"  ✔ [DNS/AntiPoison-V5.9.26] 已为 {dns_go_path} 注入 DNS 同名去重与防投毒防泄漏补丁")
 
     # E) app/dns/nameserver_cached.go: 借鉴 Xray-core 上游主线 DoChan+WithoutCancel Singleflight 隔离 + sing-box 1.14 仅正向过期缓存 0ms 乐观返回并后台异步刷新
     nc_path = os.path.join("app", "dns", "nameserver_cached.go")
