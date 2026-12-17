@@ -1,9 +1,14 @@
-name: Auto Sync & Build Latest Xray
+name: Build Custom Xray
 
 on:
-  schedule:
-    - cron: '0 */6 * * *'  # 每 6 小时自动检测一次官方是否有新版本
-  workflow_dispatch:        # 也支持随时手动强制构建
+  push:
+    branches:
+      - main
+    paths:
+      - 'patch.py'
+      - 'patches/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
     inputs:
       run_external_dns_tests:
         description: '运行公网 DNS 集成测试（需要访问外部服务，失败会停止发布）'
@@ -28,44 +33,20 @@ jobs:
         with:
           path: helper
 
-      - name: Check Upstream Official Release
+      - name: Prepare Build Metadata
         id: check_release
         run: |
-          # 1. 带鉴权获取官方 XTLS/Xray-core 最新 Release Tag（防止 API 触发限制返回 null）
-          UPSTREAM_TAG=$(curl -sL -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            https://api.github.com/repos/XTLS/Xray-core/releases/latest | jq -r .tag_name)
-          
-          echo "Upstream latest tag: $UPSTREAM_TAG"
-
-          # 校验获取到的标签是否有效
-          if [ "$UPSTREAM_TAG" = "null" ] || [ -z "$UPSTREAM_TAG" ]; then
-            echo "错误：无法获取上游最新 Tag，API 可能受限或网络异常。"
-            exit 1
-          fi
-
+          # 如需跟官方最新 Release，可改回 curl 查询；锁死版本号可避免上游改代码导致补丁锚点失效
+          UPSTREAM_TAG="v26.11.9"
+          echo "Upstream tag: $UPSTREAM_TAG"
           echo "upstream_tag=$UPSTREAM_TAG" >> $GITHUB_OUTPUT
 
           HELPER_SHA=$(git -C helper rev-parse --short=8 HEAD)
-          PATCH_HASH=$(cat helper/patch.py helper/.github/workflows/build.yml | sha256sum | cut -c1-12)
+          PATCH_HASH=$(find helper/patch.py helper/patches helper/.github/workflows/build.yml -type f 2>/dev/null | sort | xargs sha256sum | sha256sum | cut -c1-12)
           echo "helper_sha=$HELPER_SHA" >> $GITHUB_OUTPUT
           echo "patch_hash=$PATCH_HASH" >> $GITHUB_OUTPUT
-          echo "Helper commit: $HELPER_SHA | Patch hash: $PATCH_HASH"
-
-          # 2. 获取自己仓库该版本 Release 及其补丁指纹
-          REL_JSON=$(curl -sL -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            https://api.github.com/repos/${{ github.repository }}/releases/tags/$UPSTREAM_TAG)
-          MY_RELEASE=$(printf '%s' "$REL_JSON" | jq -r '.tag_name // ""')
-          REL_BODY=$(printf '%s' "$REL_JSON" | jq -r '.body // ""')
-
-          # 定时任务仅当上游 Tag 与本地补丁哈希均未变化时才跳过，保证补丁更新后能自动重编
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "$MY_RELEASE" = "$UPSTREAM_TAG" ] && printf '%s' "$REL_BODY" | grep -qF "patch-hash:$PATCH_HASH"; then
-            echo "already_built=true" >> $GITHUB_OUTPUT
-            echo "该版本与补丁哈希 ($PATCH_HASH) 均未变化，跳过构建。"
-          else
-            echo "already_built=false" >> $GITHUB_OUTPUT
-          fi
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          echo "already_built=false" >> $GITHUB_OUTPUT
+          echo "Helper commit: $HELPER_SHA \vert{} Patch hash:$PATCH_HASH"
 
       - name: Checkout Specific Version of Xray-core
         if: steps.check_release.outputs.already_built == 'false'
@@ -107,7 +88,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 与上游官方测试准备相同的 GeoIP/GeoSite 数据，固定提交避免下载期间版本变化。
           ASSET_SHA=$(curl --fail --silent --show-error --location --retry 3 \
             --connect-timeout 15 --max-time 60 \
             -H "Authorization: Bearer $GH_TOKEN" \
@@ -147,8 +127,6 @@ jobs:
         env:
           GOTOOLCHAIN: local
         run: |
-          # 这些 DNS 用例直接请求 Cloudflare、Google、AdGuard 或系统解析器。
-          # 不依赖公网的 DNS 测试仍全部执行，任何失败都会停止构建。
           go test -v -count=1 -timeout 5m \
             -skip '^(TestDOHNameServer|TestQUICNameServer|TestTCPLocalNameServer|TestLocalNameServer)($|With)' \
             ./app/dns 2>&1 | tee "$RUNNER_TEMP/dns-tests.log"
@@ -181,7 +159,7 @@ jobs:
                   continue
               lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
               hits = [i for i, line in enumerate(lines) if re.search(
-                  r"^\s*--- FAIL:|^FAIL(?:\s|$)|^panic:|fatal error:|\[build failed\]", line)]
+                  r"^\s*--- FAIL:|^FAIL(?:\s|$)|^panic:|fatal error:|[build failed]", line)]
               if not hits:
                   continue
               failures.append(f"### {name}\n")
@@ -231,7 +209,7 @@ jobs:
           tag_name: ${{ steps.check_release.outputs.upstream_tag }}
           name: Xray-core ${{ steps.check_release.outputs.upstream_tag }} (Insecure + HUD Memory + ${{ steps.check_release.outputs.helper_sha }})
           body: |
-            自动同步官方版本：**${{ steps.check_release.outputs.upstream_tag }}**
+            目标核心版本：**${{ steps.check_release.outputs.upstream_tag }}**
             - 构建身份：`helper-commit:${{ steps.check_release.outputs.helper_sha }}` | `patch-hash:${{ steps.check_release.outputs.patch_hash }}`
             - 彻底移除 TLS / legacy Common Name / SAN 限制，完美支持自签 Hysteria 2 节点。
             - 内置 UDP 127.0.0.1:10091 内存流广播，完美驱动 Web 面板与 HUD 悬浮窗，零磁盘 I/O。
