@@ -93,3 +93,12 @@ func TestRouteWatcherCancelNoBlock(t *testing.T) {
 	close(closed)
 	startWGRouteWatcher(closed, func() {})
 }
+
+func TestDefaultWARPCPSDecoy(t *testing.T) {
+	cps := BuildWGHandshakeCPSPacket()
+	if len(cps) == 0 || len(cps)%16 == 0 {
+		t.Fatalf("expected non-empty non-mod16 CPS decoy packet, got len=%d", len(cps))
+	}
+}
+
+

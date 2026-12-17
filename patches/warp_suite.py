@@ -1336,7 +1336,11 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t\tif _, ok := b.isHSActive(gen); !ok {
 \t\t\treturn
 \t\t}
-\t\t_, _ = sc.WriteTo(buildQUICShortPacket(), addr)
+\t\tdecoyPkt := BuildWGHandshakeCPSPacket()
+\t\tif len(decoyPkt) == 0 {
+\t\t\tdecoyPkt = buildQUICShortPacket()
+\t\t}
+\t\t_, _ = sc.WriteTo(decoyPkt, addr)
 \t\tt2 := time.NewTimer(time.Duration(5+mrand.IntN(7)) * time.Millisecond)
 \t\tselect {
 \t\tcase <-closeCh:
@@ -1497,7 +1501,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t}
 \t\treturn wn, werr
 \t}
-\t// Type 1 握手包（此时 reserved 已由 Send 写入）：启动 3 波次双口竞速
+\t// Type 1 握手包（此时 reserved 已由 Send 写入）：主口首包 QUIC+CPS 前置伪装 + 3 波次双口竞速
 \tif len(p) == 148 && p[0] == 1 {
 \t\tpktCopy := make([]byte, len(p))
 \t\tcopy(pktCopy, p)
@@ -1509,6 +1513,8 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\tfromDataHeal := !b.lastHealAt.IsZero() && now.Sub(b.lastHealAt) < 2*time.Second && b.hsStreak <= 1
 \t\tb.hsFromDataHeal = fromDataHeal
 \t\tlinkHealthy := !b.lastRxAt.IsZero() && now.Sub(b.lastRxAt) < 150*time.Second && !b.hsAfterRebind && !fromDataHeal && b.hsStreak <= 1
+\t\tneedPreDecoy := wgEnableJunk && (b.portFresh || b.hsStreak >= 2 || b.lastRxAt.IsZero() || now.Sub(b.lastRxAt) >= 35*time.Second)
+\t\tb.portFresh = false
 \t\t// 握手启动瞬间清零数据面无回包计时，防止竞速期间误撞
 \t\tb.txUnacked = 0
 \t\tb.firstUnackedAt = time.Time{}
@@ -1522,6 +1528,17 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t\tc = b.PacketConn
 \t\t}
 \t\tb.mu.Unlock()
+\t\tif needPreDecoy && addr != nil {
+\t\t\t// [WG-WARP-ANTIBLOCK-V5.9.23] 借鉴 AmneziaWG 2.0 I1/CPS：全新/换口/长闲置首包先发 QUIC Initial + CPS 诱饵，避免五元组首个包 148B 0x01 直接撞墙
+\t\t\t_, _ = c.WriteTo(buildQUICInitialPacket(), addr)
+\t\t\ttime.Sleep(time.Duration(7+mrand.IntN(8)) * time.Millisecond)
+\t\t\tdecoyPkt := BuildWGHandshakeCPSPacket()
+\t\t\tif len(decoyPkt) == 0 {
+\t\t\t\tdecoyPkt = buildQUICShortPacket()
+\t\t\t}
+\t\t\t_, _ = c.WriteTo(decoyPkt, addr)
+\t\t\ttime.Sleep(time.Duration(4+mrand.IntN(6)) * time.Millisecond)
+\t\t}
 \t\tn, err := c.WriteTo(p, addr)
 \t\tif err == nil && closeCh != nil {
 \t\t\tgo b.adaptiveWGHandshake(myGen, pktCopy, addr, now, linkHealthy, closeCh)
