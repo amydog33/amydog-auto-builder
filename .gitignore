@@ -16,3 +16,9 @@ _wg_patched/
 _pr7372_noise_udphop.patch
 *.exe
 *.zip
+
+# AI Studio dev server keepalive & uploads (never commit!)
+server.py
+public/
+assets/
+
