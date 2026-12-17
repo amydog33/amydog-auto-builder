@@ -204,8 +204,8 @@ def patch_warp_suite(
             with open(bind_path, "r", encoding="utf-8") as f:
                 bind_code = f.read()
 
-            if "[WG-BIND-SUITE-V5.9.14]" in bind_code:
-                print(f"  ✔ [WARP/BindSuite] {bind_path} 已包含 V5.9.14 无锁快路径/路由监听/CPS/EWMA (幂等跳过)")
+            if "[WG-BIND-SUITE-V5.9.31]" in bind_code:
+                print(f"  ✔ [WARP/BindSuite] {bind_path} 已包含 V5.9.31 批处理/零分配缓存/无锁快路径/路由监听/CPS/EWMA (幂等跳过)")
             else:
                 if any(m in bind_code for m in ("[WG-REBIND]", "[WG-JUNK]", "tuneWGUDPBuf", "[WG-OBFS]", "[WG-BIND-SUITE")):
                     raise RuntimeError(
@@ -281,6 +281,8 @@ def patch_warp_suite(
                         "\tdupBurstWinNano    atomic.Int64\n"
                         "\tdupBurstPktsA      atomic.Int32\n"
                         "\tdupBulkUntilNano   atomic.Int64\n"
+                        "\tcachedTxAddr       atomic.Pointer[wgCachedAddr]\n"
+                        "\tcachedRxEP         atomic.Pointer[wgCachedRxEP]\n"
                         "}",
                     ),
                     (
@@ -379,7 +381,7 @@ def patch_warp_suite(
 \t\t\t\t\t\t\tbufs[batchN][2] = 0
 \t\t\t\t\t\t\tbufs[batchN][3] = 0
 \t\t\t\t\t\t}
-\t\t\t\t\t\tif ep := b.parseWGAddrEndpoint(rep.addr); ep != nil {
+\t\t\t\t\t\tif ep := b.getCachedRxEndpoint(rep.addr); ep != nil {
 \t\t\t\t\t\t\tsizes[batchN] = copied
 \t\t\t\t\t\t\teps[batchN] = ep
 \t\t\t\t\t\t\tbatchN++
@@ -499,6 +501,22 @@ def patch_warp_suite(
 \t\t\t\tif n > 3 {''',
                     ),
                     (
+                        '''\t\t\t\tsizes[0] = n
+\t\t\t\teps[0] = &conn.StdNetEndpoint{AddrPort: addr.(*net.UDPAddr).AddrPort()}
+\t\t\t\treturn 1, nil''',
+                        '''\t\t\t\tsizes[0] = n
+\t\t\t\teps[0] = b.getCachedRxEndpoint(addr)
+\t\t\t\treturn 1, nil''',
+                    ),
+                    (
+                        '''func (b *bind) BatchSize() int {
+\treturn 1
+}''',
+                        '''func (b *bind) BatchSize() int {
+\treturn 64 // [WG-BATCH-V5.9.31] 开启 64 包批处理，匹配 wireguard-go 加密/发送流水线
+}''',
+                    ),
+                    (
                         '''func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
 \tb.mu.Lock()
 \tc := b.PacketConn
@@ -506,7 +524,7 @@ def patch_warp_suite(
 
 \tif c == nil {''',
                         '''func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
-\t// [WG-BIND-SUITE-V5.9.14]
+\t// [WG-BIND-SUITE-V5.9.31]
 \tb.mu.Lock()
 \tc := b.PacketConn
 \tctx := b.ctx
@@ -779,9 +797,15 @@ def patch_warp_suite(
                 next_func = bind_code.find("\nfunc ", send_start + 1)
                 send_end = len(bind_code) if next_func == -1 else next_func
                 send_body = bind_code[send_start:send_end]
-                if "c.WriteTo(" not in send_body:
-                    raise RuntimeError(f"❌ [WARP/BindSuite] 未在 {bind_path} 的 Send 函数中找到 c.WriteTo 调用")
-                send_body = send_body.replace("c.WriteTo(", "b.writeWGPacket(c, ", 1)
+                tx_anchor = "\tfor i := range bufs {\n"
+                write_anchor = "c.WriteTo(bufs[i], net.UDPAddrFromAddrPort(ep.(*conn.StdNetEndpoint).AddrPort))"
+                if tx_anchor not in send_body or write_anchor not in send_body:
+                    raise RuntimeError(f"❌ [WARP/BindSuite] 未在 {bind_path} 的 Send 函数中找到批发送/c.WriteTo 锚点")
+                send_body = send_body.replace(
+                    tx_anchor,
+                    "\tdstUDP := b.getCachedUDPAddr(ep)\n\tfor i := range bufs {\n",
+                    1,
+                ).replace(write_anchor, "b.writeWGPacket(c, bufs[i], dstUDP)", 1)
                 bind_code = bind_code[:send_start] + send_body + bind_code[send_end:]
 
                 go_bool = lambda v: "true" if v else "false"
@@ -831,6 +855,39 @@ type wgConnRef struct {
 \tpc        net.PacketConn
 \tchained   bool
 \tfinalMask bool
+}
+
+type wgCachedAddr struct {
+\tap  netip.AddrPort
+\tudp *net.UDPAddr
+}
+
+type wgCachedRxEP struct {
+\tap netip.AddrPort
+\tep *conn.StdNetEndpoint
+}
+
+func (b *bind) getCachedUDPAddr(ep conn.Endpoint) *net.UDPAddr {
+\tap := ep.(*conn.StdNetEndpoint).AddrPort
+\tif c := b.cachedTxAddr.Load(); c != nil && c.ap == ap {
+\t\treturn c.udp
+\t}
+\tudp := net.UDPAddrFromAddrPort(ap)
+\tb.cachedTxAddr.Store(&wgCachedAddr{ap: ap, udp: udp})
+\treturn udp
+}
+
+func (b *bind) getCachedRxEndpoint(addr net.Addr) conn.Endpoint {
+\tif uaddr, ok := addr.(*net.UDPAddr); ok && uaddr != nil {
+\t\tap := uaddr.AddrPort()
+\t\tif c := b.cachedRxEP.Load(); c != nil && c.ap == ap {
+\t\t\treturn c.ep
+\t\t}
+\t\tep := &conn.StdNetEndpoint{AddrPort: ap}
+\t\tb.cachedRxEP.Store(&wgCachedRxEP{ap: ap, ep: ep})
+\t\treturn ep
+\t}
+\treturn b.parseWGAddrEndpoint(addr)
 }
 
 func (b *bind) parseWGAddrEndpoint(addr net.Addr) conn.Endpoint {
@@ -2398,13 +2455,13 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
             ns_changed = ns_changed or dns_code != ns_code
             ns_code = dns_code
 
-            if "[WG-TUNQ-PRIO-V5.9.27]" in ns_code:
-                print(f"  ✔ [WARP/NetstackQ] {ns_path} 已包含 V5.9.27 低膨胀零乱序双优先级出口队列 (幂等跳过)")
+            if "[WG-TUNQ-PRIO-V5.9.31]" in ns_code:
+                print(f"  ✔ [WARP/NetstackQ] {ns_path} 已包含 V5.9.31 64包批读+低膨胀零乱序双优先级出口队列 (幂等跳过)")
             else:
                 q_repls = [
                     (
                         "const netTunQueue = 1024",
-                        "const netTunQueue = 320 // [WG-TUNQ-PRIO-V5.9.27] 收缩普通队列压低缓冲膨胀 + 严格零乱序高优队列",
+                        "const netTunQueue = 320 // [WG-TUNQ-PRIO-V5.9.31] 收缩普通队列压低缓冲膨胀 + 64包批读 + 严格零乱序高优队列",
                     ),
                     (
                         "\tpackets   chan *buf.Buffer\n",
@@ -2413,6 +2470,14 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     (
                         "\t\tpackets: make(chan *buf.Buffer, netTunQueue),\n",
                         "\t\tpriPackets: make(chan *buf.Buffer, 256),\n\t\tpackets:    make(chan *buf.Buffer, netTunQueue),\n",
+                    ),
+                    (
+                        "func (tun *netTun) BatchSize() int {\n"
+                        "\treturn 1\n"
+                        "}",
+                        "func (tun *netTun) BatchSize() int {\n"
+                        "\treturn 64 // [WG-BATCH-V5.9.31] 启用 64 包批量加密送往 bind.Send\n"
+                        "}",
                     ),
                     (
                         "func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {\n"
@@ -2425,27 +2490,41 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\treturn 0, os.ErrClosed\n"
                         "\t}\n"
                         "}",
-                        "func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {\n"
-                        "\t// [WG-TUNQ-PRIO-V5.9.27] 仅优先放行 DNS(53)/ICMP/TCP控制包，普通 UDP(如 Hysteria2 QUIC) 严格 FIFO 零乱序\n"
+                        "func (tun *netTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {\n"
+                        "\t// [WG-TUNQ-PRIO-V5.9.31] DNS(53)/ICMP/TCP控制包优先 + 普通UDP严格FIFO + 非阻塞64包攒批读减少通道/加解密锁次数\n"
+                        "\tif len(bufs) == 0 {\n"
+                        "\t\treturn 0, nil\n"
+                        "\t}\n"
+                        "\tvar first *buf.Buffer\n"
                         "\tselect {\n"
-                        "\tcase packet := <-tun.priPackets:\n"
-                        "\t\tsizes[0] = copy(buf[0][offset:], packet.Bytes())\n"
-                        "\t\tpacket.Release()\n"
-                        "\t\treturn 1, nil\n"
+                        "\tcase first = <-tun.priPackets:\n"
                         "\tdefault:\n"
+                        "\t\tselect {\n"
+                        "\t\tcase first = <-tun.priPackets:\n"
+                        "\t\tcase first = <-tun.packets:\n"
+                        "\t\tcase <-tun.closed:\n"
+                        "\t\t\treturn 0, os.ErrClosed\n"
+                        "\t\t}\n"
                         "\t}\n"
-                        "\tselect {\n"
-                        "\tcase packet := <-tun.priPackets:\n"
-                        "\t\tsizes[0] = copy(buf[0][offset:], packet.Bytes())\n"
-                        "\t\tpacket.Release()\n"
-                        "\t\treturn 1, nil\n"
-                        "\tcase packet := <-tun.packets:\n"
-                        "\t\tsizes[0] = copy(buf[0][offset:], packet.Bytes())\n"
-                        "\t\tpacket.Release()\n"
-                        "\t\treturn 1, nil\n"
-                        "\tcase <-tun.closed:\n"
-                        "\t\treturn 0, os.ErrClosed\n"
+                        "\tsizes[0] = copy(bufs[0][offset:], first.Bytes())\n"
+                        "\tfirst.Release()\n"
+                        "\tn := 1\n"
+                        "\tfor n < len(bufs) {\n"
+                        "\t\tvar next *buf.Buffer\n"
+                        "\t\tselect {\n"
+                        "\t\tcase next = <-tun.priPackets:\n"
+                        "\t\tdefault:\n"
+                        "\t\t\tselect {\n"
+                        "\t\t\tcase next = <-tun.packets:\n"
+                        "\t\t\tdefault:\n"
+                        "\t\t\t\treturn n, nil\n"
+                        "\t\t\t}\n"
+                        "\t\t}\n"
+                        "\t\tsizes[n] = copy(bufs[n][offset:], next.Bytes())\n"
+                        "\t\tnext.Release()\n"
+                        "\t\tn++\n"
                         "\t}\n"
+                        "\treturn n, nil\n"
                         "}",
                     ),
                     (
@@ -2513,7 +2592,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     for o, n in q_repls:
                         ns_code = ns_code.replace(o, n, 1)
                     ns_changed = True
-                    print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.27 低膨胀零乱序双优先级出口队列 (320普通FIFO + 256 DNS/ICMP/TCP控高优)")
+                    print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.31 64包批读与低膨胀零乱序双优先级出口队列 (320普通FIFO + 256 DNS/ICMP/TCP控高优)")
                 else:
                     print(f"  ⚠ [WARP/NetstackQ] {ns_path} 双优先级队列锚点未全匹配，跳过")
             if ns_changed:
