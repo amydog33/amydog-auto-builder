@@ -1038,22 +1038,22 @@ func buildQUICTLSClientHello(scid []byte) []byte {
 \te1 := make([]byte, 0, 4+extLen)
 \te1 = append(e1, 0x00, 0x00, byte(extLen>>8), byte(extLen), byte(listLen>>8), byte(listLen), 0x00, byte(len(sniBytes)>>8), byte(len(sniBytes)))
 \te1 = append(e1, sniBytes...)
-\textList = append(textList, e1)
+\textList = append(extList, e1)
 
 \t// 2) supported_groups (0x000a): GREASE, x25519, secp256r1
-\textList = append(textList, []byte{0x00, 0x0a, 0x00, 0x08, 0x00, 0x06, byte(gGroup >> 8), byte(gGroup), 0x00, 0x1d, 0x00, 0x17})
+\textList = append(extList, []byte{0x00, 0x0a, 0x00, 0x08, 0x00, 0x06, byte(gGroup >> 8), byte(gGroup), 0x00, 0x1d, 0x00, 0x17})
 
 \t// 3) application_layer_protocol_negotiation (0x0010): h3
-\textList = append(textList, []byte{0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '3'})
+\textList = append(extList, []byte{0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '3'})
 
 \t// 4) signature_algorithms (0x000d)
-\textList = append(textList, []byte{0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01})
+\textList = append(extList, []byte{0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01})
 
 \t// 5) psk_key_exchange_modes (0x002d): psk_dhe_ke
-\textList = append(textList, []byte{0x00, 0x2d, 0x00, 0x02, 0x01, 0x01})
+\textList = append(extList, []byte{0x00, 0x2d, 0x00, 0x02, 0x01, 0x01})
 
 \t// 6) supported_versions (0x002b): GREASE, TLS 1.3
-\textList = append(textList, []byte{0x00, 0x2b, 0x00, 0x05, 0x04, byte(gVer >> 8), byte(gVer), 0x03, 0x04})
+\textList = append(extList, []byte{0x00, 0x2b, 0x00, 0x05, 0x04, byte(gVer >> 8), byte(gVer), 0x03, 0x04})
 
 \t// 7) key_share (0x0033): GREASE 1B share + X25519 random 32B public key
 \tvar pubKey [32]byte
@@ -1061,7 +1061,7 @@ func buildQUICTLSClientHello(scid []byte) []byte {
 \te7 := make([]byte, 0, 47)
 \te7 = append(e7, 0x00, 0x33, 0x00, 0x2b, 0x00, 0x29, byte(gGroup>>8), byte(gGroup), 0x00, 0x01, 0x00, 0x00, 0x1d, 0x00, 0x20)
 \te7 = append(e7, pubKey[:]...)
-\textList = append(textList, e7)
+\textList = append(extList, e7)
 
 \t// 8) quic_transport_parameters (0x0039)
 \ttp := make([]byte, 0, 56)
@@ -1079,7 +1079,7 @@ func buildQUICTLSClientHello(scid []byte) []byte {
 \te8 := make([]byte, 0, 4+len(tp))
 \te8 = append(e8, 0x00, 0x39, byte(len(tp)>>8), byte(len(tp)))
 \te8 = append(e8, tp...)
-\textList = append(textList, e8)
+\textList = append(extList, e8)
 
 \t// Chrome 110+ 随机洗牌扩展顺序，避免固定 JA4/TLS 指纹序列特征
 \tmrand.Shuffle(len(extList), func(i, j int) {
