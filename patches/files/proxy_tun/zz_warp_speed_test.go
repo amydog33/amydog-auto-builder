@@ -1,0 +1,112 @@
+// [WARP-SPEED-TESTS-V5.9.12]
+package tun
+
+import (
+    "context"
+    "encoding/binary"
+    "io"
+    "net/netip"
+    "testing"
+    "time"
+
+    "github.com/xtls/xray-core/common/buf"
+)
+
+func TestWARPTCPRemoteStartupStillHalvesOnLoss(t *testing.T) {
+    for _, remote := range []bool{false, true} {
+        s := &stack{mtu: 1280, window: tcpLargeWindow, stamps: remote}
+        f := flow{src: netip.MustParseAddrPort("192.0.2.1:443"), dst: netip.MustParseAddrPort("192.0.2.2:12345")}
+        c := newTCPConn(s, f)
+        c.synchronize(segment{seq: 100, window: 65535})
+        want := uint32(10 * c.mss)
+        if remote { want = uint32(16 * c.mss) }
+        if c.cwnd != want { t.Fatalf("remote=%v: initial cwnd=%d, want %d", remote, c.cwnd, want) }
+        c.sndNxt = c.sndUna + c.cwnd
+        c.congested()
+        if c.cwnd != want/2 || c.ssthresh != want/2 || !c.recovering {
+            t.Fatalf("remote=%v: loss did not halve flight: cwnd=%d ssthresh=%d", remote, c.cwnd, c.ssthresh)
+        }
+    }
+}
+
+func TestWARPTCPRemoteACKDoesNotWaitForLargeWindow(t *testing.T) {
+    for _, remote := range []bool{false, true} {
+        l := newLink()
+        packets := make(chan []byte, 4)
+        l.out = func(p []byte) { packets <- p }
+        s := &stack{mtu: 1280, window: tcpLargeWindow, stamps: remote, tun: l}
+        f := flow{src: netip.MustParseAddrPort("192.0.2.1:443"), dst: netip.MustParseAddrPort("192.0.2.2:12345")}
+        c := newTCPConn(s, f)
+        c.synchronize(segment{seq: 100, window: 65535})
+        c.established = true
+        c.rcvAcked = c.rcvNxt
+        c.mu.Lock()
+        func() {
+            defer func() {
+                c.err = io.ErrClosedPipe
+                if c.timer != nil { c.timer.Stop() }
+                c.rcvQueue = buf.ReleaseMulti(c.rcvQueue)
+                c.mu.Unlock()
+            }()
+            start := c.rcvNxt
+            payload := make([]byte, c.mss)
+            c.receive(segment{seq: c.rcvNxt, flags: tcpAck, payload: payload})
+            select {
+            case <-packets: t.Fatal("one full segment was acknowledged before the reader or timer")
+            default:
+            }
+            c.receive(segment{seq: c.rcvNxt, flags: tcpAck, payload: payload})
+            if remote {
+                select {
+                case p := <-packets:
+                    if got := binary.BigEndian.Uint32(p[c.ipSize+8:]); got != start+uint32(2*c.mss) {
+                        t.Fatalf("ack=%d, want %d", got, start+uint32(2*c.mss))
+                    }
+                default: t.Fatal("remote ACK is waiting for the receive window or timer")
+                }
+            } else {
+                select {
+                case <-packets: t.Fatal("local TUN received the remote ACK policy")
+                default:
+                }
+            }
+        }()
+    }
+}
+
+func TestWARPTCPRemoteRTOStillBacksOff(t *testing.T) {
+    l := newLink()
+    packets := make(chan []byte, 2)
+    l.out = func(p []byte) { packets <- p }
+    s := &stack{ctx: context.Background(), mtu: 1280, window: tcpLargeWindow, stamps: true, tun: l}
+    f := flow{src: netip.MustParseAddrPort("192.0.2.1:443"), dst: netip.MustParseAddrPort("192.0.2.2:12345")}
+    c := newTCPConn(s, f)
+    c.synchronize(segment{seq: 100, window: 65535})
+    c.established = true
+    c.rcvAcked = c.rcvNxt
+    payload := make([]byte, c.mss)
+    c.sndQueue = buf.MergeBytes(nil, payload)
+    c.sndNxt = c.sndUna + uint32(len(payload))
+    c.sndBase = c.sndUna
+    c.timedAt = time.Time{}
+    c.stalled = c.retransmitTicks - 1
+    before := c.retransmitTicks
+    c.tick()
+    c.mu.Lock()
+    defer c.mu.Unlock()
+    defer func() {
+        c.err = io.ErrClosedPipe
+        if c.timer != nil { c.timer.Stop() }
+        c.sndQueue = buf.ReleaseMulti(c.sndQueue)
+    }()
+    if c.retransmits != 1 || c.retransmitTicks != 2*before || c.cwnd != uint32(c.mss) {
+        t.Fatalf("RTO policy changed: retransmits=%d ticks=%d cwnd=%d", c.retransmits, c.retransmitTicks, c.cwnd)
+    }
+    select {
+    case p := <-packets:
+        if got := binary.BigEndian.Uint32(p[c.ipSize+4:]); got != c.sndUna || len(p)-c.ipSize-tcpHeaderSize != len(payload) {
+            t.Fatalf("RTO did not retransmit the outstanding segment: seq=%d length=%d", got, len(p))
+        }
+    default: t.Fatal("RTO backed off without retransmitting")
+    }
+}

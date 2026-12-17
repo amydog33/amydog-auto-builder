@@ -1,0 +1,18 @@
+# Local secrets & GUI backups (never commit!)
+.patch_upgrader_gui.json
+.patch_gui_backups/
+.patch_stage_*
+.patch_restore_*
+.patch_b2_*
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+
+# Build / temp artifacts
+_wg_patched/
+_pr7372_noise_udphop.patch
+*.exe
+*.zip

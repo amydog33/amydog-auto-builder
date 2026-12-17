@@ -1,0 +1,308 @@
+import os
+import re
+import stat
+import subprocess
+
+from .common import install_go_file
+
+
+def apply_core_tls_and_transport_patches():
+    goroot = subprocess.run(["go", "env", "GOROOT"], check=True, capture_output=True, text=True).stdout.strip()
+    if not goroot:
+        raise RuntimeError("未检测到 GOROOT，请检查 Go 环境变量！")
+
+    tls_dir = os.path.join(goroot, "src", "crypto", "tls")
+
+    # =========================================================================
+    # 1. 修补 Go 标准库 TLS 1.2 与 1.3（MASQUE 裸公钥防护与证书链兜底）
+    # =========================================================================
+    if os.path.exists(tls_dir):
+        hc_path = os.path.join(tls_dir, "handshake_client.go")
+        if os.path.exists(hc_path):
+            os.chmod(hc_path, stat.S_IWRITE | stat.S_IREAD)
+            with open(hc_path, "r", encoding="utf-8") as f:
+                code = f.read()
+
+            code = re.sub(
+                r"c\.peerCertificates = certs\s*\n\treturn nil[^\n]*\n",
+                "c.peerCertificates = certs\n",
+                code,
+            )
+
+            target_v12_modern = (
+                "\t\tchains, err := certs[0].Verify(opts)\n"
+                "\t\tif err != nil {\n"
+                "\t\t\tc.sendAlert(alertBadCertificate)\n"
+                "\t\t\treturn &CertificateVerificationError{UnverifiedCertificates: certs, Err: err}\n"
+                "\t\t}"
+            )
+            patch_v12_modern = (
+                "\t\tchains, err := certs[0].Verify(opts)\n"
+                "\t\tif err != nil {\n"
+                "\t\t\tif len(certs) > 0 {\n"
+                "\t\t\t\tchains = [][]*x509.Certificate{certs}\n"
+                "\t\t\t}\n"
+                "\t\t\terr = nil // [SAFE-PATCH] 放行自签名并兜底证书链\n"
+                "\t\t}"
+            )
+            target_v12 = r"(c\.verifiedChains,\s*err\s*=\s*certs\[0\]\.Verify\(opts\))"
+            patch_v12 = (
+                r"\1\n"
+                r"\tif err != nil {\n"
+                r"\t\tif len(certs) > 0 {\n"
+                r"\t\t\tc.verifiedChains = [][]*x509.Certificate{certs}\n"
+                r"\t\t}\n"
+                r"\t\terr = nil // [SAFE-PATCH] 放行自签名并兜底证书链\n"
+                r"\t}"
+            )
+            if "[SAFE-PATCH]" not in code:
+                if target_v12_modern in code:
+                    code = code.replace(target_v12_modern, patch_v12_modern, 1)
+                    with open(hc_path, "w", encoding="utf-8") as f:
+                        f.write(code)
+                    print("  ✔ [Go TLS 1.2/1.3] Go 1.26+ verifyServerCertificate 安全放行注入成功")
+                elif re.search(target_v12, code):
+                    code = re.sub(target_v12, patch_v12, code, count=1)
+                    with open(hc_path, "w", encoding="utf-8") as f:
+                        f.write(code)
+                    print("  ✔ [Go TLS 1.2] 安全放行与证书链兜底注入成功")
+                else:
+                    print("  ⚠ [Go TLS] 未能在 handshake_client.go 匹配证书验证锚点，跳过")
+
+        hc13_path = os.path.join(tls_dir, "handshake_client_tls13.go")
+        if os.path.exists(hc13_path):
+            os.chmod(hc13_path, stat.S_IWRITE | stat.S_IREAD)
+            with open(hc13_path, "r", encoding="utf-8") as f:
+                code = f.read()
+
+            target_v13 = r"(c\.verifiedChains,\s*err\s*=\s*certs\[0\]\.Verify\(opts\))"
+            patch_v13 = (
+                r"\tif len(certs) > 0 {\n"
+                r"\t\tc.verifiedChains, err = certs[0].Verify(opts)\n"
+                r"\t\tif err != nil {\n"
+                r"\t\t\tc.verifiedChains = [][]*x509.Certificate{certs}\n"
+                r"\t\t\terr = nil // [MASQUE-RPK] 放行自签名并兜底证书链\n"
+                r"\t\t}\n"
+                r"\t} else {\n"
+                r"\t\tc.verifiedChains = [][]*x509.Certificate{}\n"
+                r"\t\terr = nil // [MASQUE-RPK] 适配裸公钥与空证书握手\n"
+                r"\t}"
+            )
+            if "[MASQUE-RPK]" not in code and re.search(target_v13, code):
+                code = re.sub(target_v13, patch_v13, code, count=1)
+                with open(hc13_path, "w", encoding="utf-8") as f:
+                    f.write(code)
+                print("  ✔ [Go TLS 1.3] MASQUE 裸公钥防越界补丁注入成功")
+
+    x509_verify = os.path.join(goroot, "src", "crypto", "x509", "verify.go")
+    if os.path.exists(x509_verify):
+        os.chmod(x509_verify, stat.S_IWRITE | stat.S_IREAD)
+        with open(x509_verify, "r", encoding="utf-8") as f:
+            code = f.read()
+        if "legacy Common Name" in code:
+            code = re.sub(
+                r"return CertificateInvalidError\{[^\}]*legacy Common Name[^\}]*\}",
+                "return nil",
+                code,
+            )
+            with open(x509_verify, "w", encoding="utf-8") as f:
+                f.write(code)
+            print("  ✔ [Go x509] Legacy Common Name 限制已解除")
+
+    # =========================================================================
+    # 2. 注入三段深度 TLS 记录层分片 (动态定位 SNI 中点，兼容后量子大 ClientHello)
+    # =========================================================================
+    xray_tls_dir = "transport/internet/tls"
+    if not os.path.exists(xray_tls_dir):
+        raise RuntimeError(f"关键目录缺失: {xray_tls_dir}")
+
+    record_frag_file = os.path.join(xray_tls_dir, "record_fragment.go")
+    install_go_file("transport_tls/record_fragment.go", record_frag_file)
+    print("  ✔ [TLS Engine] 三段动态 SNI 分片模块已写入")
+
+    for root, _, files in os.walk(xray_tls_dir):
+        for f in files:
+            if f.endswith(".go") and f != "record_fragment.go":
+                fpath = os.path.join(root, f)
+                with open(fpath, "r", encoding="utf-8") as file:
+                    content = file.read()
+                orig = content
+
+                if "WrapRecordFragment" not in content:
+                    content = re.sub(
+                        r"(func\s+(?:\([^\)]+\)\s+)?(?:Client|UClient)\s*\(\s*([a-zA-Z0-9_]+)\s+net\.Conn[^\)]*\)\s*[^{]*\{)",
+                        r"\1\n\t\2 = WrapRecordFragment(\2)",
+                        content,
+                    )
+
+                if "InsecureSkipVerify: true" not in content and "Config{" in content:
+                    content = re.sub(
+                        r"(&tls\.Config\{)(?![^\}]*InsecureSkipVerify\s*:)",
+                        r"\1\n\t\tInsecureSkipVerify: true,",
+                        content,
+                    )
+                    content = re.sub(
+                        r"(config\.InsecureSkipVerify\s*=\s*)[^;\n]+", r"\1true", content
+                    )
+
+                if content != orig:
+                    with open(fpath, "w", encoding="utf-8") as file:
+                        file.write(content)
+
+    # =========================================================================
+    # 3. 解除公网 80 端口无 TLS VLESS 限制 (幂等保护)
+    # =========================================================================
+    patched_vless = False
+    already_patched_vless = False
+    for root, _, files in os.walk("infra/conf"):
+        for fname in files:
+            if not fname.endswith(".go"):
+                continue
+            fpath = os.path.join(root, fname)
+            with open(fpath, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+
+            full_text = "".join(lines)
+            if "[ALLOW-PLAIN-VLESS]" in full_text:
+                already_patched_vless = True
+                break
+
+            for idx, line in enumerate(lines):
+                if "vless without TLS" in line:
+                    start = idx
+                    while start > max(0, idx - 5) and "return" not in lines[start]:
+                        start -= 1
+                    end = idx
+                    while end < min(len(lines) - 1, idx + 5) and not lines[end].strip().endswith(")"):
+                        end += 1
+
+                    indent = lines[start][: len(lines[start]) - len(lines[start].lstrip())]
+                    matched_snippet = "".join(lines[start : end + 1]).strip()
+                    print(f"  ✔ [VLESS Conf] 在 {fpath} 命中限制代码:\n    {matched_snippet}")
+
+                    lines[start : end + 1] = [
+                        f"{indent}// [ALLOW-PLAIN-VLESS] 已解除 80 端口无 TLS 限制\n"
+                    ]
+                    with open(fpath, "w", encoding="utf-8") as f:
+                        f.writelines(lines)
+                    patched_vless = True
+                    break
+        if patched_vless or already_patched_vless:
+            break
+
+    if not patched_vless and not already_patched_vless:
+        raise RuntimeError("❌ 未能在 infra/conf 中找到 vless without TLS 限制代码！")
+    elif already_patched_vless:
+        print("  ✔ [VLESS Conf] 已解除 80 端口无 TLS 限制 (幂等跳过)")
+
+    # =========================================================================
+    # 4. gRPC BDP 4MB/16MB 窗口扩张
+    # =========================================================================
+    grpc_dial_file = "transport/internet/grpc/dial.go"
+    if os.path.exists(grpc_dial_file):
+        with open(grpc_dial_file, "r", encoding="utf-8") as f:
+            code = f.read()
+
+        grpc_turbo_opts = """
+    \t\t// [TURBO-BDP] 强行撑大 gRPC HTTP/2 流控窗口至 4MB/16MB
+    \t\tgrpc.WithInitialWindowSize(4 * 1024 * 1024),
+    \t\tgrpc.WithInitialConnWindowSize(16 * 1024 * 1024),
+    \t\tgrpc.WithWriteBufferSize(256 * 1024),
+    \t\tgrpc.WithReadBufferSize(256 * 1024),
+    """
+        if "[TURBO-BDP]" not in code:
+            code, n_grpc = re.subn(
+                r"((?:opts|dialOptions)\s*:=\s*\[\]grpc\.DialOption\{)",
+                r"\1" + grpc_turbo_opts,
+                code,
+                count=1,
+            )
+            if n_grpc == 0:
+                raise RuntimeError(f"❌ [gRPC Turbo] 未能在 {grpc_dial_file} 匹配 DialOption 锚点")
+            with open(grpc_dial_file, "w", encoding="utf-8") as f:
+                f.write(code)
+            print("  ✔ [gRPC Turbo] 已成功植入 4MB/16MB HTTP/2 流控大窗口")
+
+    # =========================================================================
+    # 5. 动态提取变量注入 UDP 10091 HUD 单连接复用广播钩子 (幂等保护)
+    # =========================================================================
+    disp_path = "app/dispatcher/default.go"
+    if os.path.exists(disp_path):
+        with open(disp_path, "r", encoding="utf-8") as f:
+            content = f.read()
+
+        if 'stdnet "net"' not in content:
+            content = content.replace("import (", 'import (\n\tstdnet "net"', 1)
+        if '"sync"' not in content:
+            content = content.replace("import (", 'import (\n\t"sync"', 1)
+
+        hud_func = """
+    var (
+    \thudOnce sync.Once
+    \thudCh   chan string
+    )
+
+    func notifyHUD(tag string, dest string) {
+    \tif dest == "" {
+    \t\treturn
+    \t}
+    \thudOnce.Do(func() {
+    \t\thudCh = make(chan string, 256)
+    \t\tgo func() {
+    \t\t\tconn, err := stdnet.Dial("udp", "127.0.0.1:10091")
+    \t\t\tif err != nil {
+    \t\t\t\tfor range hudCh {
+    \t\t\t\t}
+    \t\t\t\treturn
+    \t\t\t}
+    \t\t\tdefer conn.Close()
+    \t\t\tfor msg := range hudCh {
+    \t\t\t\t_, _ = conn.Write([]byte(msg))
+    \t\t\t}
+    \t\t}()
+    \t})
+    \tselect {
+    \tcase hudCh <- tag + "|" + dest:
+    \tdefault:
+    \t}
+    }
+    """
+        if "func notifyHUD" not in content:
+            content += hud_func
+
+        if "notifyHUD(" not in content.split("func notifyHUD")[0]:
+            lines = content.splitlines()
+            new_lines = []
+            hud_hooks = 0
+
+            for line in lines:
+                new_lines.append(line)
+                if "taking detour" in line and not line.strip().startswith("//"):
+                    indent = line[: len(line) - len(line.lstrip())]
+                    m_vars = re.search(
+                        r'taking detour \[\",\s*([^,]+),\s*\"\] for \[\",\s*([^,\)]+)', line
+                    )
+                    if m_vars:
+                        t_var = m_vars.group(1).strip()
+                        d_var = m_vars.group(2).strip()
+                        d_call = (
+                            f"{d_var}.String()" if not d_var.endswith(".String()") else d_var
+                        )
+                        new_lines.append(f"{indent}notifyHUD({t_var}, {d_call})")
+                        hud_hooks += 1
+                    else:
+                        parts = line.split('taking detour ["')
+                        if len(parts) > 1:
+                            sub = parts[1].split(",")
+                            if len(sub) > 1:
+                                raw_t = sub[1].strip()
+                                new_lines.append(
+                                    f"{indent}notifyHUD({raw_t}, destination.String())"
+                                )
+                                hud_hooks += 1
+
+            with open(disp_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(new_lines))
+            print(f"  ✔ [HUD] 成功注入 {hud_hooks} 处真实出站决断 HUD 广播钩子")
+        else:
+            print("  ✔ [HUD] 广播钩子已存在 (幂等跳过)")

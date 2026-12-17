@@ -1,0 +1,228 @@
+import os
+
+
+def patch_dns_and_wg_domain_v585():
+    # A) app/dns/nameserver_udp.go: UDP DNS 650ms / 1500ms 自动补发（正常 206ms 返回零额外包，丢包 0.86s 自愈，不再等 4s 回退国内污染 DNS）
+    udp_dns_path = os.path.join("app", "dns", "nameserver_udp.go")
+    if os.path.exists(udp_dns_path):
+        with open(udp_dns_path, "r", encoding="utf-8") as f:
+            ucode = f.read()
+        if "[WG-DNS-RETRY-V5.9.8]" in ucode:
+            print(f"  ✔ [WARP/DNS-V5.9.8] {udp_dns_path} 已包含 UDP DNS 补发与重复回包去重 (幂等跳过)")
+        else:
+            dns_repls = [
+                (
+                    "\trequests        map[uint16]*udpDnsRequest\n",
+                    "\trequests        map[uint16]*udpDnsRequest\n\trecentDone      map[uint16]time.Time\n",
+                ),
+                (
+                    "\t\trequests:        make(map[uint16]*udpDnsRequest),\n",
+                    "\t\trequests:        make(map[uint16]*udpDnsRequest),\n\t\trecentDone:      make(map[uint16]time.Time),\n",
+                ),
+                (
+                    "\tif len(s.requests) == 0 {\n\t\treturn errors.New(s.Name(), \" nothing to do. stopping...\")\n\t}",
+                    "\tfor id, exp := range s.recentDone {\n"
+                    "\t\tif exp.Before(now) {\n"
+                    "\t\t\tdelete(s.recentDone, id)\n"
+                    "\t\t}\n"
+                    "\t}\n"
+                    "\tif len(s.requests) == 0 && len(s.recentDone) == 0 {\n"
+                    "\t\treturn errors.New(s.Name(), \" nothing to do. stopping...\")\n"
+                    "\t}",
+                ),
+                (
+                    "\treq, ok := s.requests[id]\n"
+                    "\tif ok {\n"
+                    "\t\t// remove the pending request\n"
+                    "\t\tdelete(s.requests, id)\n"
+                    "\t}\n"
+                    "\ts.Unlock()\n"
+                    "\tif !ok {\n",
+                    "\treq, ok := s.requests[id]\n"
+                    "\tif ok {\n"
+                    "\t\t// remove the pending request and keep 15s dedup window for retry replies\n"
+                    "\t\tdelete(s.requests, id)\n"
+                    "\t\tif s.recentDone == nil {\n"
+                    "\t\t\ts.recentDone = make(map[uint16]time.Time)\n"
+                    "\t\t}\n"
+                    "\t\ts.recentDone[id] = time.Now().Add(15 * time.Second)\n"
+                    "\t} else if exp, done := s.recentDone[id]; done && !exp.Before(time.Now()) {\n"
+                    "\t\ts.Unlock()\n"
+                    "\t\treturn\n"
+                    "\t}\n"
+                    "\ts.Unlock()\n"
+                    "\tif !ok {\n",
+                ),
+                (
+                    "\treq.expire = time.Now().Add(time.Second * 8)\n\ts.requests[id] = req",
+                    "\treq.expire = time.Now().Add(time.Second * 15)\n\tdelete(s.recentDone, id)\n\ts.requests[id] = req",
+                ),
+                (
+                    "\t\ts.udpServer.Dispatch(toDnsContext(ctx, s.address.String()), *s.address, b)",
+                    "\t\t// [WG-DNS-RETRY-V5.9.8] [WG-DNS-RETRY-V5.8.5] UDP DNS 丢包 650ms/1500ms 自动补发 + 15s 重复回包去重\n"
+                    "\t\tretryMsg := req.msg\n"
+                    "\t\treqID := req.msg.ID\n"
+                    "\t\ts.udpServer.Dispatch(toDnsContext(ctx, s.address.String()), *s.address, b)\n"
+                    "\t\tgo func(qctx context.Context, id uint16, msg *dnsmessage.Message) {\n"
+                    "\t\t\tfor _, wait := range [...]time.Duration{650 * time.Millisecond, 850 * time.Millisecond} {\n"
+                    "\t\t\t\tt := time.NewTimer(wait)\n"
+                    "\t\t\t\tselect {\n"
+                    "\t\t\t\tcase <-qctx.Done():\n"
+                    "\t\t\t\t\tt.Stop()\n"
+                    "\t\t\t\t\treturn\n"
+                    "\t\t\t\tcase <-t.C:\n"
+                    "\t\t\t\t}\n"
+                    "\t\t\t\ts.RLock()\n"
+                    "\t\t\t\t_, pending := s.requests[id]\n"
+                    "\t\t\t\ts.RUnlock()\n"
+                    "\t\t\t\tif !pending {\n"
+                    "\t\t\t\t\treturn\n"
+                    "\t\t\t\t}\n"
+                    "\t\t\t\tif rb, perr := dns.PackMessage(msg); perr == nil {\n"
+                    "\t\t\t\t\ts.udpServer.Dispatch(toDnsContext(qctx, s.address.String()), *s.address, rb)\n"
+                    "\t\t\t\t}\n"
+                    "\t\t\t}\n"
+                    "\t\t}(ctx, reqID, retryMsg)",
+                ),
+            ]
+            for idx, (old_u, new_u) in enumerate(dns_repls, 1):
+                if old_u not in ucode:
+                    raise RuntimeError(f"❌ [WARP/DNS-V5.9.8] 未能在 {udp_dns_path} 匹配第 {idx} 处锚点")
+                ucode = ucode.replace(old_u, new_u, 1)
+            with open(udp_dns_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(ucode)
+            print(f"  ✔ [WARP/DNS-V5.9.8] 已为 {udp_dns_path} 注入 UDP DNS 650ms/1500ms 补发 + 15s 重复回包去重")
+
+    # B) proxy/wireguard/client.go: PreserveTargetDomain + 8s 建连保底 + bind.ctx 生命周期隔离 + Stats 4MB UDP Buffer 透传
+    wg_client_path = os.path.join("proxy", "wireguard", "client.go")
+    if os.path.exists(wg_client_path):
+        with open(wg_client_path, "r", encoding="utf-8") as f:
+            ccode = f.read()
+        if "[WG-CLIENT-V5.9.5]" in ccode:
+            print(f"  ✔ [WARP/Client-V5.9.5] {wg_client_path} 已包含 V5.9.5 完整补丁 (幂等跳过)")
+        else:
+            old_proc = "// Process implements proxy.Outbound.Process.\nfunc (h *Handler) Process("
+            new_proc = (
+                "// [WG-CLIENT-V5.9.5] PreserveTargetDomain 通知 outbound/handler 为 WireGuard TCP 保留域名，激活 netstack.go 4-IP Happy Eyeballs\n"
+                "func (*Handler) PreserveTargetDomain() bool { return true }\n\n"
+                "// Process implements proxy.Outbound.Process.\nfunc (h *Handler) Process("
+            )
+            old_dial = (
+                "\t\tif sessionPolicy.Timeouts.Handshake != 0 {\n"
+                "\t\t\ttimeoutCtx, timeoutCancel := context.WithTimeout(ctx, sessionPolicy.Timeouts.Handshake)\n"
+                "\t\t\tconn, err = h.tnet.DialContext(timeoutCtx, \"tcp\", ob.Target.NetAddr())\n"
+                "\t\t\ttimeoutCancel()\n"
+                "\t\t}"
+            )
+            new_dial = (
+                "\t\tif sessionPolicy.Timeouts.Handshake != 0 {\n"
+                "\t\t\tdialTimeout := sessionPolicy.Timeouts.Handshake\n"
+                "\t\t\tif dialTimeout < 12*time.Second {\n"
+                "\t\t\t\tdialTimeout = 12 * time.Second\n"
+                "\t\t\t}\n"
+                "\t\t\ttimeoutCtx, timeoutCancel := context.WithTimeout(ctx, dialTimeout)\n"
+                "\t\t\tconn, err = h.tnet.DialContext(timeoutCtx, \"tcp\", ob.Target.NetAddr())\n"
+                "\t\t\ttimeoutCancel()\n"
+                "\t\t}"
+            )
+            old_udp_dial = '\t\tconn, err := h.tnet.Dial("udp", ob.Target.NetAddr())'
+            new_udp_dial = '\t\tconn, err := h.tnet.DialContext(ctx, "udp", ob.Target.NetAddr()) // [WG-CLIENT-V5.9.7]'
+            old_setctx = "\th.bind.SetCtx(ctx)"
+            new_setctx = "\th.bind.SetCtx(context.WithoutCancel(ctx)) // [WG-CLIENT-V5.9.5] 防止单条请求取消污染共享 bind 生命周期"
+            old_pcc = (
+                "func (c *PacketCounterConnection) WriteTo(p []byte, addr net.Addr) (n int, err error) {\n"
+                "\tn, err = c.PacketConn.WriteTo(p, addr)\n"
+                "\tif err == nil && c.WriteCounter != nil {\n"
+                "\t\tc.WriteCounter.Add(int64(n))\n"
+                "\t}\n"
+                "\treturn\n"
+                "}"
+            )
+            new_pcc = (
+                old_pcc
+                + "\n\nfunc (c *PacketCounterConnection) SetReadBuffer(bytes int) error {\n"
+                + "\ttype rbufSetter interface{ SetReadBuffer(int) error }\n"
+                + "\tif s, ok := c.PacketConn.(rbufSetter); ok {\n"
+                + "\t\treturn s.SetReadBuffer(bytes)\n"
+                + "\t}\n"
+                + "\treturn nil\n"
+                + "}\n\n"
+                + "func (c *PacketCounterConnection) SetWriteBuffer(bytes int) error {\n"
+                + "\ttype wbufSetter interface{ SetWriteBuffer(int) error }\n"
+                + "\tif s, ok := c.PacketConn.(wbufSetter); ok {\n"
+                + "\t\treturn s.SetWriteBuffer(bytes)\n"
+                + "\t}\n"
+                + "\treturn nil\n"
+                + "}"
+            )
+            if old_proc not in ccode or old_dial not in ccode or old_udp_dial not in ccode or old_setctx not in ccode or old_pcc not in ccode:
+                raise RuntimeError(f"❌ [WARP/Client-V5.9.5] 未能在 {wg_client_path} 匹配锚点")
+            ccode = (
+                ccode.replace(old_proc, new_proc, 1)
+                .replace(old_dial, new_dial, 1)
+                .replace(old_udp_dial, new_udp_dial, 1)
+                .replace(old_setctx, new_setctx, 1)
+                .replace(old_pcc, new_pcc, 1)
+            )
+            with open(wg_client_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(ccode)
+            print(f"  ✔ [WARP/Client-V5.9.5] 已为 {wg_client_path} 启用 PreserveTargetDomain、bind.ctx 隔离与 4MB UDP Buffer 透传")
+
+    # C) app/proxyman/outbound/handler.go: 仅对实现 PreserveTargetDomain() 的 WireGuard TCP 跳过单 IP 随机预解析
+    ob_path = os.path.join("app", "proxyman", "outbound", "handler.go")
+    if os.path.exists(ob_path):
+        with open(ob_path, "r", encoding="utf-8") as f:
+            ocode = f.read()
+        if "[WG-PRESERVE-DOMAIN-V5.8.5]" in ocode:
+            print(f"  ✔ [WARP/Outbound-V5.8.5] {ob_path} 已包含 WireGuard TCP 域名透传 (幂等跳过)")
+        else:
+            old_skip_main = "\t\tif session.SkipDNSResolveFromContext(ctx) {"
+            old_skip_rel = "\tif h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain()"
+            if old_skip_main in ocode:
+                ocode = ocode.replace(
+                    old_skip_main,
+                    "\t\t// [WG-PRESERVE-DOMAIN-V5.8.5] 仅对 WireGuard TCP 跳过单 IP 随机预解析，让 netstack.go 4-IP Happy Eyeballs 真正接管\n"
+                    "\t\t_, wgPreserve := h.proxy.(interface{ PreserveTargetDomain() bool })\n"
+                    "\t\tif session.SkipDNSResolveFromContext(ctx) || (wgPreserve && ob.Target.Network == net.Network_TCP) {",
+                    1,
+                )
+            elif old_skip_rel in ocode:
+                ocode = ocode.replace(
+                    old_skip_rel,
+                    "\t// [WG-PRESERVE-DOMAIN-V5.8.5] 仅对 WireGuard TCP 跳过单 IP 随机预解析，让 netstack.go 4-IP Happy Eyeballs 真正接管\n"
+                    "\t_, wgPreserve := h.proxy.(interface{ PreserveTargetDomain() bool })\n"
+                    "\tif !(wgPreserve && ob.Target.Network == net.Network_TCP) && h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain()",
+                    1,
+                )
+            else:
+                raise RuntimeError(f"❌ [WARP/Outbound-V5.8.5] 未能在 {ob_path} 匹配 TargetStrategy/SkipDNSResolve 锚点")
+            with open(ob_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(ocode)
+            print(f"  ✔ [WARP/Outbound-V5.8.5] 已为 {ob_path} 激活 WireGuard TCP 域名透传")
+
+
+def patch_wg_sockopt_v595():
+    # [WG-V5.9.5-UPGRADED] Windows 出站 UDP Socket 创建即直设 4MB Winsock 收发缓冲，彻底免疫默认 64KB 丢包
+    so_path = os.path.join("transport", "internet", "sockopt_windows.go")
+    if not os.path.exists(so_path):
+        return
+    with open(so_path, "r", encoding="utf-8") as f:
+        scode = f.read()
+    if "[WG-SOCKOPT-V5.9.5]" in scode:
+        print(f"  ✔ [WARP/Sockopt-V5.9.5] {so_path} 已包含 4MB UDP 缓冲注入 (幂等跳过)")
+        return
+    anchor = "func applyOutboundSocketOptions(network string, address string, fd uintptr, config *SocketConfig) error {"
+    if anchor not in scode:
+        raise RuntimeError(f"❌ [WARP/Sockopt-V5.9.5] 未能在 {so_path} 匹配 applyOutboundSocketOptions 锚点")
+    inject = (
+        anchor
+        + "\n\tif isUDPSocket(network) {\n"
+        + "\t\t// [WG-SOCKOPT-V5.9.5] Force 4MB Winsock UDP buffer at socket creation\n"
+        + "\t\t_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024)\n"
+        + "\t\t_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)\n"
+        + "\t}"
+    )
+    scode = scode.replace(anchor, inject, 1)
+    with open(so_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(scode)
+    print(f"  ✔ [WARP/Sockopt-V5.9.5] 已为 {so_path} 注入出站 UDP 4MB Winsock 缓冲")
