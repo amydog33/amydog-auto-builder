@@ -323,6 +323,269 @@ def patch_dns_and_wg_domain_v585():
                 f.write(dcode)
             print(f"  ✔ [DNS/AntiPoison-V5.9.20] 已为 {dns_go_path} 注入 DNS 去重与防投毒防泄漏补丁")
 
+    # E) app/dns/nameserver_cached.go: 借鉴 Xray-core 上游主线 DoChan+WithoutCancel Singleflight 隔离 + sing-box 1.14 仅正向过期缓存 0ms 乐观返回并后台异步刷新
+    nc_path = os.path.join("app", "dns", "nameserver_cached.go")
+    if os.path.exists(nc_path):
+        with open(nc_path, "r", encoding="utf-8") as f:
+            ncode = f.read()
+        if "[DNS-SWR-DOCHAN-V5.9.22]" in ncode:
+            print(f"  ✔ [DNS/Cached-V5.9.22] {nc_path} 已包含 DoChan 隔离与正向 Optimistic SWR 补丁 (幂等跳过)")
+        else:
+            old_stale = (
+                "\t\t\t\tif cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {\n"
+                '\t\t\t\t\terrors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)\n'
+            )
+            new_stale = (
+                "\t\t\t\t// [DNS-SWR-DOCHAN-V5.9.22] 借鉴 sing-box 1.14 乐观缓存：仅当历史正向记录(err==nil且有IP)过期24h内时 0ms 先行返回并后台刷新\n"
+                "\t\t\t\tif (cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl)) ||\n"
+                "\t\t\t\t\t(!cache.serveStale && err == nil && len(ips) > 0 && ttl > -86400) {\n"
+                '\t\t\t\t\terrors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)\n'
+            )
+            old_fetch = (
+                "\tv, _, _ := s.getCacheController().requestGroup.Do(key, func() (any, error) {\n"
+                "\t\treturn doFetch(ctx, s, fqdn, option), nil\n"
+                "\t})\n"
+                "\tret := v.(result)\n\n"
+                "\treturn ret.ips, ret.ttl, ret.error"
+            )
+            new_fetch = (
+                "\t// [DNS-SWR-DOCHAN-V5.9.22] 借鉴 Xray-core 主线 DoChan + WithoutCancel，防止单个调用方取消导致并发查询全员失败或阻塞\n"
+                "\tch := s.getCacheController().requestGroup.DoChan(key, func() (any, error) {\n"
+                "\t\tsharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)\n"
+                "\t\tdefer cancel()\n"
+                "\t\treturn doFetch(sharedCtx, s, fqdn, option), nil\n"
+                "\t})\n"
+                "\tselect {\n"
+                "\tcase <-ctx.Done():\n"
+                "\t\treturn nil, 0, ctx.Err()\n"
+                "\tcase res := <-ch:\n"
+                "\t\tret := res.Val.(result)\n"
+                "\t\treturn ret.ips, ret.ttl, ret.error\n"
+                "\t}"
+            )
+            if old_stale not in ncode or old_fetch not in ncode:
+                raise RuntimeError(f"❌ [DNS/Cached-V5.9.22] 未能在 {nc_path} 匹配锚点")
+            ncode = ncode.replace(old_stale, new_stale, 1).replace(old_fetch, new_fetch, 1)
+            with open(nc_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(ncode)
+            print(f"  ✔ [DNS/Cached-V5.9.22] 已为 {nc_path} 注入 DoChan 并发隔离与仅正向 0ms 乐观缓存刷新")
+
+    # F) transport/internet/dialer.go + happy_eyeballs.go: 借鉴 sing-box 默认 RFC 8305 (250ms/4并发) 多 IP TCP 竞速与首连胜出即刻返回
+    dialer_path = os.path.join("transport", "internet", "dialer.go")
+    he_path = os.path.join("transport", "internet", "happy_eyeballs.go")
+    if os.path.exists(dialer_path) and os.path.exists(he_path):
+        with open(dialer_path, "r", encoding="utf-8") as f:
+            dlcode = f.read()
+        if "[HE-AUTO-V5.9.22]" in dlcode:
+            print(f"  ✔ [Dialer/HE-V5.9.22] {dialer_path} 已激活默认多 IP Happy Eyeballs 竞速 (幂等跳过)")
+        else:
+            old_dl = "\t\t} else if sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.TryDelayMs == 0 || sockopt.HappyEyeballs.MaxConcurrentTry == 0 || len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {"
+            new_dl = (
+                "\t\t// [HE-AUTO-V5.9.22] 解析出多 IP 时即使未配置 HappyEyeballs JSON 也自动触发 250ms/4 并发 RFC 8305 竞速，避免单 IP 随机踩中黑洞/卡死 IPv6\n"
+                "\t\t} else if len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {"
+            )
+            if old_dl not in dlcode:
+                raise RuntimeError(f"❌ [Dialer/HE-V5.9.22] 未能在 {dialer_path} 匹配 HappyEyeballs 判定锚点")
+            dlcode = dlcode.replace(old_dl, new_dl, 1)
+            with open(dialer_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(dlcode)
+            print(f"  ✔ [Dialer/HE-V5.9.22] 已在 {dialer_path} 为多 IP TCP 出站启用自动 Happy Eyeballs")
+
+        with open(he_path, "r", encoding="utf-8") as f:
+            hecode = f.read()
+        if "[HE-FASTWIN-V5.9.22]" in hecode:
+            print(f"  ✔ [HE/FastWin-V5.9.22] {he_path} 已包含首连即刻返回与默认参数兜底 (幂等跳过)")
+        else:
+            old_he = (
+                "func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Port, sockopt *SocketConfig, domain string) (net.Conn, error) {\n"
+                "\tif len(ips) < 2 {\n"
+                '\t\tpanic("at least 2 ips is required to race dial")\n'
+                "\t}\n\n"
+                "\tprioritizeIPv6 := sockopt.HappyEyeballs.PrioritizeIpv6\n"
+                "\tinterleave := sockopt.HappyEyeballs.Interleave\n"
+                "\ttryDelayMs := time.Duration(sockopt.HappyEyeballs.TryDelayMs) * time.Millisecond\n"
+                "\tmaxConcurrentTry := sockopt.HappyEyeballs.MaxConcurrentTry\n\n"
+                "\tips = sortIPs(ips, prioritizeIPv6, interleave)\n"
+                "\tnewCtx, cancel := context.WithCancel(ctx)\n"
+                "\tdefer cancel()\n"
+                "\tresultCh := make(chan *result, len(ips))\n"
+                "\tnextTryIndex := 0\n"
+                "\tactiveNum := uint32(0)\n"
+                "\ttimer := time.NewTimer(0)\n"
+                "\tvar winConn net.Conn\n"
+                '\terrors.LogDebug(ctx, "happy eyeballs racing dial for ", domain, " with IPs ", ips)\n'
+                "\tfor {\n"
+                "\t\tselect {\n"
+                "\t\tcase r := <-resultCh:\n"
+                "\t\t\tactiveNum--\n"
+                "\t\t\tselect {\n"
+                "\t\t\tcase <-ctx.Done():\n"
+                "\t\t\t\tcancel()\n"
+                "\t\t\t\ttimer.Stop()\n"
+                "\t\t\t\tif winConn != nil {\n"
+                "\t\t\t\t\twinConn.Close()\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif r.conn != nil {\n"
+                "\t\t\t\t\tr.conn.Close()\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif activeNum == 0 {\n"
+                "\t\t\t\t\treturn nil, ctx.Err()\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tcontinue\n"
+                "\t\t\tdefault:\n"
+                "\t\t\t\tif r.conn != nil {\n"
+                "\t\t\t\t\tcancel()\n"
+                "\t\t\t\t\ttimer.Stop()\n"
+                "\t\t\t\t\tif winConn == nil {\n"
+                "\t\t\t\t\t\twinConn = r.conn\n"
+                '\t\t\t\t\t\terrors.LogDebug(ctx, "happy eyeballs established connection for ", domain, " with IP ", ips[r.index])\n'
+                "\t\t\t\t\t} else {\n"
+                "\t\t\t\t\t\tr.conn.Close()\n"
+                "\t\t\t\t\t}\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif winConn != nil && activeNum == 0 {\n"
+                "\t\t\t\t\treturn winConn, nil\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif winConn != nil {\n"
+                "\t\t\t\t\tcontinue\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif nextTryIndex < len(ips) {\n"
+                "\t\t\t\t\ttimer.Reset(0)\n"
+                "\t\t\t\t\tcontinue\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif activeNum == 0 {\n"
+                '\t\t\t\t\terrors.LogDebugInner(ctx, r.err, "happy eyeballs no connection established for ", domain)\n'
+                "\t\t\t\t\treturn nil, r.err\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\ttimer.Stop()\n"
+                "\t\t\t\tcontinue\n"
+                "\t\t\t}\n\n"
+                "\t\tcase <-timer.C:\n"
+                "\t\t\tif nextTryIndex == len(ips) || activeNum == maxConcurrentTry {\n"
+                '\t\t\t\tpanic("impossible situation")\n'
+                "\t\t\t}\n"
+                "\t\t\tgo tcpTryDial(newCtx, src, sockopt, ips[nextTryIndex], port, nextTryIndex, resultCh)\n"
+                "\t\t\tactiveNum++\n"
+                "\t\t\tnextTryIndex++\n"
+                "\t\t\tif nextTryIndex == len(ips) || activeNum == maxConcurrentTry {\n"
+                "\t\t\t\ttimer.Stop()\n"
+                "\t\t\t} else {\n"
+                "\t\t\t\ttimer.Reset(tryDelayMs)\n"
+                "\t\t\t}\n"
+                "\t\t\tcontinue\n"
+                "\t\t}\n"
+                "\t}\n"
+                "}"
+            )
+            new_he = (
+                "// [HE-FASTWIN-V5.9.22] 异步排空败者连接，避免 TcpRaceDial 等待慢节点 teardown 阻塞胜出连接\n"
+                "func drainRaceConns(resultCh <-chan *result, rem uint32) {\n"
+                "\tfor rem > 0 {\n"
+                "\t\tr := <-resultCh\n"
+                "\t\trem--\n"
+                "\t\tif r != nil && r.conn != nil {\n"
+                "\t\t\t_ = r.conn.Close()\n"
+                "\t\t}\n"
+                "\t}\n"
+                "}\n\n"
+                "func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Port, sockopt *SocketConfig, domain string) (net.Conn, error) {\n"
+                "\tif len(ips) < 2 {\n"
+                '\t\tpanic("at least 2 ips is required to race dial")\n'
+                "\t}\n\n"
+                "\tprioritizeIPv6 := sockopt != nil && sockopt.DomainStrategy.PreferIP6() && !sockopt.DomainStrategy.PreferIP4()\n"
+                "\tinterleave := uint32(1)\n"
+                "\ttryDelayMs := 250 * time.Millisecond\n"
+                "\tmaxConcurrentTry := uint32(4)\n"
+                "\tif sockopt != nil && sockopt.HappyEyeballs != nil {\n"
+                "\t\tprioritizeIPv6 = sockopt.HappyEyeballs.PrioritizeIpv6\n"
+                "\t\tif sockopt.HappyEyeballs.Interleave > 0 {\n"
+                "\t\t\tinterleave = sockopt.HappyEyeballs.Interleave\n"
+                "\t\t}\n"
+                "\t\tif sockopt.HappyEyeballs.TryDelayMs > 0 {\n"
+                "\t\t\ttryDelayMs = time.Duration(sockopt.HappyEyeballs.TryDelayMs) * time.Millisecond\n"
+                "\t\t}\n"
+                "\t\tif sockopt.HappyEyeballs.MaxConcurrentTry > 0 {\n"
+                "\t\t\tmaxConcurrentTry = sockopt.HappyEyeballs.MaxConcurrentTry\n"
+                "\t\t}\n"
+                "\t}\n\n"
+                "\tips = sortIPs(ips, prioritizeIPv6, interleave)\n"
+                "\tnewCtx, cancel := context.WithCancel(ctx)\n"
+                "\tdefer cancel()\n"
+                "\tresultCh := make(chan *result, len(ips))\n"
+                "\tnextTryIndex := 0\n"
+                "\tactiveNum := uint32(0)\n"
+                "\ttimer := time.NewTimer(0)\n"
+                "\tdefer timer.Stop()\n"
+                '\terrors.LogDebug(ctx, "happy eyeballs racing dial for ", domain, " with IPs ", ips)\n'
+                "\tfor {\n"
+                "\t\tselect {\n"
+                "\t\tcase <-ctx.Done():\n"
+                "\t\t\tcancel()\n"
+                "\t\t\ttimer.Stop()\n"
+                "\t\t\tif activeNum > 0 {\n"
+                "\t\t\t\tgo drainRaceConns(resultCh, activeNum)\n"
+                "\t\t\t}\n"
+                "\t\t\treturn nil, ctx.Err()\n"
+                "\t\tcase r := <-resultCh:\n"
+                "\t\t\tactiveNum--\n"
+                "\t\t\tselect {\n"
+                "\t\t\tcase <-ctx.Done():\n"
+                "\t\t\t\tcancel()\n"
+                "\t\t\t\ttimer.Stop()\n"
+                "\t\t\t\tif r.conn != nil {\n"
+                "\t\t\t\t\tr.conn.Close()\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif activeNum > 0 {\n"
+                "\t\t\t\t\tgo drainRaceConns(resultCh, activeNum)\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\treturn nil, ctx.Err()\n"
+                "\t\t\tdefault:\n"
+                "\t\t\t\tif r.conn != nil {\n"
+                "\t\t\t\t\tcancel()\n"
+                "\t\t\t\t\ttimer.Stop()\n"
+                '\t\t\t\t\terrors.LogDebug(ctx, "happy eyeballs established connection for ", domain, " with IP ", ips[r.index])\n'
+                "\t\t\t\t\tif activeNum > 0 {\n"
+                "\t\t\t\t\t\tgo drainRaceConns(resultCh, activeNum)\n"
+                "\t\t\t\t\t}\n"
+                "\t\t\t\t\treturn r.conn, nil\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif nextTryIndex < len(ips) {\n"
+                "\t\t\t\t\ttimer.Reset(0)\n"
+                "\t\t\t\t\tcontinue\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif activeNum == 0 {\n"
+                '\t\t\t\t\terrors.LogDebugInner(ctx, r.err, "happy eyeballs no connection established for ", domain)\n'
+                "\t\t\t\t\treturn nil, r.err\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\ttimer.Stop()\n"
+                "\t\t\t\tcontinue\n"
+                "\t\t\t}\n\n"
+                "\t\tcase <-timer.C:\n"
+                "\t\t\tif nextTryIndex == len(ips) || activeNum == maxConcurrentTry {\n"
+                "\t\t\t\ttimer.Stop()\n"
+                "\t\t\t\tcontinue\n"
+                "\t\t\t}\n"
+                "\t\t\tgo tcpTryDial(newCtx, src, sockopt, ips[nextTryIndex], port, nextTryIndex, resultCh)\n"
+                "\t\t\tactiveNum++\n"
+                "\t\t\tnextTryIndex++\n"
+                "\t\t\tif nextTryIndex == len(ips) || activeNum == maxConcurrentTry {\n"
+                "\t\t\t\ttimer.Stop()\n"
+                "\t\t\t} else {\n"
+                "\t\t\t\ttimer.Reset(tryDelayMs)\n"
+                "\t\t\t}\n"
+                "\t\t\tcontinue\n"
+                "\t\t}\n"
+                "\t}\n"
+                "}"
+            )
+            if old_he not in hecode:
+                raise RuntimeError(f"❌ [HE/FastWin-V5.9.22] 未能在 {he_path} 匹配 TcpRaceDial 锚点")
+            hecode = hecode.replace(old_he, new_he, 1)
+            with open(he_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(hecode)
+            print(f"  ✔ [HE/FastWin-V5.9.22] 已为 {he_path} 注入 RFC8305 默认兜底与胜出连接零等待立即返回")
+
+
 
 def patch_wg_sockopt_v595():
     # [WG-V5.9.5-UPGRADED] Windows 出站 UDP Socket 创建即直设 4MB Winsock 收发缓冲，彻底免疫默认 64KB 丢包
