@@ -51,9 +51,16 @@ func findSNIMidOffset(b []byte, recLen int) int {
 	return 0
 }
 
+type noDelayer interface {
+	SetNoDelay(bool) error
+}
+
 func (f *recordFragmentConn) Write(b []byte) (int, error) {
 	if !f.fragmented && len(b) > 160 && b[0] == 0x16 && b[1] == 0x03 && b[5] == 0x01 {
 		f.fragmented = true
+		if nd, ok := f.Conn.(noDelayer); ok {
+			_ = nd.SetNoDelay(true)
+		}
 		recLen := int(b[3])<<8 | int(b[4])
 		if len(b) >= 5+recLen && recLen > 140 {
 			cuts := []int{40, 110, recLen}

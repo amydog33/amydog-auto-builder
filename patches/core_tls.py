@@ -224,6 +224,37 @@ def apply_core_tls_and_transport_patches():
             print("  ✔ [gRPC Turbo] 已成功植入 4MB/16MB HTTP/2 流控大窗口")
 
     # =========================================================================
+    # 4.1 WebSocket 环形收发缓冲扩张 (64KB，借鉴 Sing-box/Mihomo 实践提升高吞吐吞吐)
+    # =========================================================================
+    ws_dial_file = "transport/internet/websocket/dialer.go"
+    if os.path.exists(ws_dial_file):
+        with open(ws_dial_file, "r", encoding="utf-8") as f:
+            wscode = f.read()
+
+        if "[TURBO-WS]" in wscode:
+            print("  ✔ [WebSocket Turbo] 64KB 收发缓冲已注入 (幂等跳过)")
+        else:
+            if "ReadBufferSize:" in wscode:
+                wscode = re.sub(r"ReadBufferSize:\s*\d+[^,\n]*,?", "ReadBufferSize: 64 * 1024, // [TURBO-WS]", wscode)
+                wscode = re.sub(r"WriteBufferSize:\s*\d+[^,\n]*,?", "WriteBufferSize: 64 * 1024, // [TURBO-WS]", wscode)
+                with open(ws_dial_file, "w", encoding="utf-8") as f:
+                    f.write(wscode)
+                print("  ✔ [WebSocket Turbo] 已将现有 WebSocket 缓冲扩张至 64KB")
+            elif "&websocket.Dialer{" in wscode:
+                ws_turbo = (
+                    "&websocket.Dialer{\n"
+                    "\t\t// [TURBO-WS] 扩充 WebSocket 收发环形缓冲至 64KB 降低高码率传输 GC 与小包系统调用\n"
+                    "\t\tReadBufferSize:   64 * 1024,\n"
+                    "\t\tWriteBufferSize:  64 * 1024,"
+                )
+                wscode = wscode.replace("&websocket.Dialer{", ws_turbo, 1)
+                with open(ws_dial_file, "w", encoding="utf-8") as f:
+                    f.write(wscode)
+                print("  ✔ [WebSocket Turbo] 已成功植入 64KB WebSocket 收发大缓冲")
+            else:
+                print("  ⚠ [WebSocket Turbo] 未能在 dialer.go 匹配 Dialer 锚点，跳过")
+
+    # =========================================================================
     # 5. 动态提取变量注入 UDP 10091 HUD 单连接复用广播钩子 (幂等保护)
     # =========================================================================
     disp_path = "app/dispatcher/default.go"

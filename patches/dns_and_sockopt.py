@@ -247,3 +247,26 @@ def patch_wg_sockopt_v595():
                 with open(so_linux_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(lcode)
                 print(f"  ✔ [WARP/Sockopt-Linux] 已为 {so_linux_path} 注入出站 UDP 4MB 缓冲")
+
+    # 借鉴 Sing-box/Darwin 实践: macOS 出站 UDP 也设置 4MB 缓冲
+    so_darwin_path = os.path.join("transport", "internet", "sockopt_darwin.go")
+    if os.path.exists(so_darwin_path):
+        with open(so_darwin_path, "r", encoding="utf-8") as f:
+            dcode = f.read()
+        if "[WG-SOCKOPT-V5.9.5]" in dcode:
+            print(f"  ✔ [WARP/Sockopt-Darwin] {so_darwin_path} 已包含 4MB UDP 缓冲注入 (幂等跳过)")
+        else:
+            anchor = "func applyOutboundSocketOptions(network string, address string, fd uintptr, config *SocketConfig) error {"
+            if anchor in dcode:
+                dinject = (
+                    anchor
+                    + "\n\tif network == \"udp\" || network == \"udp4\" || network == \"udp6\" {\n"
+                    + "\t\t// [WG-SOCKOPT-V5.9.5] Force 4MB Darwin UDP socket buffer\n"
+                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024)\n"
+                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)\n"
+                    + "\t}"
+                )
+                dcode = dcode.replace(anchor, dinject, 1)
+                with open(so_darwin_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(dcode)
+                print(f"  ✔ [WARP/Sockopt-Darwin] 已为 {so_darwin_path} 注入出站 UDP 4MB 缓冲")

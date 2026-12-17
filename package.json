@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "python3 server.py || python server.py || node -e 'require(\"http\").createServer((_,res)=>res.end(\"OK\")).listen(3000)'",
+    "dev": "node -e 'require(\"http\").createServer((_,res)=>res.end(\"OK\")).listen(3000)'",
     "build": "echo 'No frontend build needed'",
-    "start": "python3 server.py || python server.py || node -e 'require(\"http\").createServer((_,res)=>res.end(\"OK\")).listen(3000)'",
+    "start": "node -e 'require(\"http\").createServer((_,res)=>res.end(\"OK\")).listen(3000)'",
     "lint": "echo 'Skipped'"
   }
 }
