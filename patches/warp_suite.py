@@ -259,6 +259,7 @@ def patch_warp_suite(
                         "\ttrickleRx          int\n"
                         "\tlastTrickleHealAt  time.Time\n"
                         "\ttrickleStreak      int\n"
+                        "\ttrickleBadHits     int\n"
                         "\ttrickleHealAt      time.Time\n"
                         "\tlastNoiseAt        time.Time\n"
                         "\tnextNoiseDelay     time.Duration\n"
@@ -328,6 +329,7 @@ def patch_warp_suite(
 \tb.trickleRx = 0
 \tb.lastTrickleHealAt = time.Time{}
 \tb.trickleStreak = 0
+\tb.trickleBadHits = 0
 \tb.trickleHealAt = time.Time{}
 \tb.lastNoiseAt = time.Time{}
 \tb.nextNoiseDelay = 0
@@ -468,6 +470,7 @@ def patch_warp_suite(
 \t\t\t\t\tb.trickleWinStart = time.Time{}
 \t\t\t\t\tb.trickleTx = 0
 \t\t\t\t\tb.trickleRx = 0
+\t\t\t\t\tb.trickleBadHits = 0
 \t\t\t\t\tb.trickleHealAt = time.Time{}
 \t\t\t\t}
 \t\t\t\tb.mu.Unlock()
@@ -586,6 +589,7 @@ def patch_warp_suite(
 \t\t\t\tb.trickleWinStart = time.Time{}
 \t\t\t\tb.trickleTx = 0
 \t\t\t\tb.trickleRx = 0
+\t\t\t\tb.trickleBadHits = 0
 \t\t\t} else {
 \t\t\t\t// 1) [V5.9.6] 仅以真实 Type4 载荷回包判定活跃，3.5s/14包克制识别断流，首轮先试同口握手再换口
 \t\t\t\trecentRx := !b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) <= 15*time.Second
@@ -631,6 +635,7 @@ def patch_warp_suite(
 \t\t\t\t\tb.trickleWinStart = time.Time{}
 \t\t\t\t\tb.trickleTx = 0
 \t\t\t\t\tb.trickleRx = 0
+\t\t\t\t\tb.trickleBadHits = 0
 \t\t\t\t\tneedDataHeal = true
 \t\t\t\t\tif (b.healFalseStreak >= 1 || b.payloadRxSinceReb == 0) && (b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= healCooldown-2*time.Second) {
 \t\t\t\t\t\tb.trickleHealAt = now
@@ -640,7 +645,7 @@ def patch_warp_suite(
 \t\t\t\t\t\thealLog = "[WG-DATA-HEAL] 3.5s silent drop detected, testing same-port fast handshake"
 \t\t\t\t\t}
 \t\t\t\t} else {
-\t\t\t\t\t// 2) [V5.9.0] BoringTun 认证下行真实缺包率 + 渗漏检测 ([WG-TRICKLE-HEAL])
+\t\t\t\t\t// 2) [V5.9.15] BoringTun 认证下行真实缺包率 + 渗漏检测 ([WG-TRICKLE-HEAL])：仅真黑洞/极端渗漏连续两窗确认才换口
 \t\t\t\t\tif b.trickleWinStart.IsZero() || now.Sub(b.trickleWinStart) > 4500*time.Millisecond {
 \t\t\t\t\t\tb.trickleWinStart = now
 \t\t\t\t\t\tb.trickleTx = 0
@@ -653,20 +658,26 @@ def patch_warp_suite(
 \t\t\t\t\t\tbtRx, btMissed, btLossPct, btFresh := wgdevice.GetRxLossSnapshot(healDevice)
 \t\t\t\t\t\t// 若 BoringTun 认证序号显示下行健康 (<25% 缺包且有 >=6 个连续认证回包)，说明是正常全速上传而非断流，禁止误判！
 \t\t\t\t\t\tuploadHealthy := btFresh && btRx >= 6 && btLossPct < 25
-\t\t\t\t\t\tsevereAuthDrop := btFresh && (btRx+btMissed) >= 20 && btLossPct >= 50
-\t\t\t\t\t\tratioTrickle := !uploadHealthy && wRx >= 1 && ((wTx >= 18 && wRx*10 < wTx) || (wTx >= 10 && wRx == 1))
-\t\t\t\t\t\ttrickleCooldown := 18 * time.Second
-\t\t\t\t\t\tif b.trickleStreak == 1 {
-\t\t\t\t\t\t\ttrickleCooldown = 45 * time.Second
-\t\t\t\t\t\t} else if b.trickleStreak >= 2 {
-\t\t\t\t\t\t\ttrickleCooldown = 90 * time.Second
+\t\t\t\t\t\tsevereAuthDrop := btFresh && (btRx+btMissed) >= 30 && ((btLossPct >= 75 && btRx < 20) || btLossPct >= 85)
+\t\t\t\t\t\tratioTrickle := !uploadHealthy && !(btFresh && btRx >= 20 && btLossPct < 75) && wRx >= 1 && ((wTx >= 18 && wRx*10 < wTx) || (wTx >= 10 && wRx == 1))
+\t\t\t\t\t\tif severeAuthDrop || ratioTrickle {
+\t\t\t\t\t\t\tb.trickleBadHits++
+\t\t\t\t\t\t} else {
+\t\t\t\t\t\t\tb.trickleBadHits = 0
 \t\t\t\t\t\t}
-\t\t\t\t\t\tif (severeAuthDrop || ratioTrickle) &&
+\t\t\t\t\t\ttrickleCooldown := 30 * time.Second
+\t\t\t\t\t\tif b.trickleStreak == 1 {
+\t\t\t\t\t\t\ttrickleCooldown = 60 * time.Second
+\t\t\t\t\t\t} else if b.trickleStreak >= 2 {
+\t\t\t\t\t\t\ttrickleCooldown = 120 * time.Second
+\t\t\t\t\t\t}
+\t\t\t\t\t\tif b.trickleBadHits >= 2 && (severeAuthDrop || ratioTrickle) &&
 \t\t\t\t\t\t\t(b.lastTrickleHealAt.IsZero() || now.Sub(b.lastTrickleHealAt) >= trickleCooldown) &&
-\t\t\t\t\t\t\t(b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 12*time.Second) {
+\t\t\t\t\t\t\t(b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 15*time.Second) {
 \t\t\t\t\t\t\tb.lastTrickleHealAt = now
 \t\t\t\t\t\t\tb.lastHealAt = now
 \t\t\t\t\t\t\tb.trickleStreak++
+\t\t\t\t\t\t\tb.trickleBadHits = 0
 \t\t\t\t\t\t\tb.trickleHealAt = now
 \t\t\t\t\t\t\tb.txUnacked = 0
 \t\t\t\t\t\t\tb.firstUnackedAt = time.Time{}
@@ -682,7 +693,7 @@ def patch_warp_suite(
 \t\t\t\t\t\t\t\thealLog = "[WG-TRICKLE-HEAL] 2.4s severe trickle/blackhole (tx=" + strconv.Itoa(wTx) + " rx=" + strconv.Itoa(wRx) + "), triggering fresh-port handshake"
 \t\t\t\t\t\t\t}
 \t\t\t\t\t\t} else {
-\t\t\t\t\t\t\tif uploadHealthy || (wRx >= 8 && wRx*4 >= wTx) {
+\t\t\t\t\t\t\tif uploadHealthy || (!b.lastTrickleHealAt.IsZero() && now.Sub(b.lastTrickleHealAt) >= 180*time.Second) {
 \t\t\t\t\t\t\t\tb.trickleStreak = 0
 \t\t\t\t\t\t\t}
 \t\t\t\t\t\t\tb.trickleWinStart = now
@@ -1389,6 +1400,7 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t\t\tb.trickleWinStart = time.Time{}
 \t\t\tb.trickleTx = 0
 \t\t\tb.trickleRx = 0
+\t\t\tb.trickleBadHits = 0
 \t\t\tb.trickleHealAt = time.Time{}
 \t\t\tshCh := b.shadowType2Ch
 \t\t\tb.mu.Unlock()
@@ -1496,6 +1508,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\tb.trickleWinStart = time.Time{}
 \t\tb.trickleTx = 0
 \t\tb.trickleRx = 0
+\t\tb.trickleBadHits = 0
 \t\tcloseCh := b.closeCh
 \t\tif b.PacketConn != nil {
 \t\t\tc = b.PacketConn

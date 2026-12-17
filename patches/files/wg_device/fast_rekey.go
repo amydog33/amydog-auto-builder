@@ -204,7 +204,10 @@ func GetRxLossSnapshot(target *Device) (rx uint64, missed uint64, lossPct int, f
 		if target != nil && st.dev != target {
 			continue
 		}
-		if st.curActive && st.curRx >= 8 && !st.curStart.IsZero() && now.Sub(st.curStart) >= 1200*time.Millisecond && st.curMax >= st.curBase {
+		if st.hasPrev && now.Sub(st.prevAt) <= 6*time.Second && (st.prevRx+st.prevMissed) > 0 {
+			totRx += st.prevRx
+			totMissed += st.prevMissed
+		} else if st.curActive && st.curRx >= 10 && !st.curStart.IsZero() && now.Sub(st.curStart) >= 2200*time.Millisecond && st.curMax >= st.curBase {
 			exp := st.curMax - st.curBase + 1
 			miss := uint64(0)
 			if exp > st.curRx {
@@ -212,9 +215,6 @@ func GetRxLossSnapshot(target *Device) (rx uint64, missed uint64, lossPct int, f
 			}
 			totRx += st.curRx
 			totMissed += miss
-		} else if st.hasPrev && now.Sub(st.prevAt) <= 6*time.Second && (st.prevRx+st.prevMissed) > 0 {
-			totRx += st.prevRx
-			totMissed += st.prevMissed
 		}
 	}
 	if totRx+totMissed > 0 {
