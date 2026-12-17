@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node -e 'require(\"http\").createServer((_,res)=>res.end(\"OK\")).listen(3000)'",
+    "dev": "node -e 'require(\"http\").createServer((_,res)=>{res.writeHead(200,{\"Content-Type\":\"text/html;charset=utf-8\"});res.end(\"<body style=background:#121417;color:#7a828e;margin:0;padding:16px;font-family:system-ui,sans-serif;font-size:13px>OK\")}).listen(3000)'",
     "build": "echo 'No frontend build needed'",
-    "start": "node -e 'require(\"http\").createServer((_,res)=>res.end(\"OK\")).listen(3000)'",
+    "start": "node -e 'require(\"http\").createServer((_,res)=>{res.writeHead(200,{\"Content-Type\":\"text/html;charset=utf-8\"});res.end(\"<body style=background:#121417;color:#7a828e;margin:0;padding:16px;font-family:system-ui,sans-serif;font-size:13px>OK\")}).listen(3000)'",
     "lint": "echo 'Skipped'"
   }
 }
