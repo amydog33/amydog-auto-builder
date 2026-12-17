@@ -1479,10 +1479,10 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \t\t}
 \t}
 
-\t// [V5.9.21] 健康链路 120s Rekey 放宽主口等待至 1350ms，避免晚高峰 ~1s 抖动触发影子口无效换口打断链式长连接
-\tshadowWait := 700 * time.Millisecond
+\t// [V5.9.27] 收紧断流/死口容忍：主口常规 330ms 内回包，死口 580ms 即并发影子端口抢救、Wave2 1.1s 换口重握，消除 1.8~5s 卡顿
+\tshadowWait := 350 * time.Millisecond
 \tif primaryFirst {
-\t\tshadowWait = 1350 * time.Millisecond
+\t\tshadowWait = 580 * time.Millisecond
 \t}
 \tif !sleepOrStop(shadowWait) {
 \t\treturn
@@ -1495,9 +1495,9 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \t}
 
 \t// Wave 2：主口与影子口均无 Type 2 时，优先触发带新 TAI64N 时间戳的重握+换口（防下行丢包引发服务端重放拒绝），否则补发兜底
-\twave2Wait := 1200 * time.Millisecond
+\twave2Wait := 850 * time.Millisecond
 \tif wgEnableRebind && !hasFinalMask {
-\t\twave2Wait = 1850 * time.Millisecond
+\t\twave2Wait = 1100 * time.Millisecond
 \t}
 \tif !sleepOrStop(wave2Wait) {
 \t\treturn
@@ -2339,13 +2339,13 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
             ns_changed = ns_changed or dns_code != ns_code
             ns_code = dns_code
 
-            if "[WG-TUNQ-PRIO-V5.9.26]" in ns_code:
-                print(f"  ✔ [WARP/NetstackQ] {ns_path} 已包含 V5.9.26 零乱序双优先级出口队列 (幂等跳过)")
+            if "[WG-TUNQ-PRIO-V5.9.27]" in ns_code:
+                print(f"  ✔ [WARP/NetstackQ] {ns_path} 已包含 V5.9.27 低膨胀零乱序双优先级出口队列 (幂等跳过)")
             else:
                 q_repls = [
                     (
                         "const netTunQueue = 1024",
-                        "const netTunQueue = 1024 // [WG-TUNQ-PRIO-V5.9.26] 保留足额普通队列容积 + 严格零乱序高优队列",
+                        "const netTunQueue = 320 // [WG-TUNQ-PRIO-V5.9.27] 收缩普通队列压低缓冲膨胀 + 严格零乱序高优队列",
                     ),
                     (
                         "\tpackets   chan *buf.Buffer\n",
@@ -2367,7 +2367,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t}\n"
                         "}",
                         "func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {\n"
-                        "\t// [WG-TUNQ-PRIO-V5.9.26] 仅优先放行 DNS(53)/ICMP/TCP控制包，普通 UDP(如 Hysteria2 QUIC) 严格 FIFO 零乱序\n"
+                        "\t// [WG-TUNQ-PRIO-V5.9.27] 仅优先放行 DNS(53)/ICMP/TCP控制包，普通 UDP(如 Hysteria2 QUIC) 严格 FIFO 零乱序\n"
                         "\tselect {\n"
                         "\tcase packet := <-tun.priPackets:\n"
                         "\t\tsizes[0] = copy(buf[0][offset:], packet.Bytes())\n"
@@ -2454,7 +2454,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     for o, n in q_repls:
                         ns_code = ns_code.replace(o, n, 1)
                     ns_changed = True
-                    print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.26 零乱序双优先级出口队列 (1024普通FIFO + 256 DNS/ICMP/TCP控高优)")
+                    print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.27 低膨胀零乱序双优先级出口队列 (320普通FIFO + 256 DNS/ICMP/TCP控高优)")
                 else:
                     print(f"  ⚠ [WARP/NetstackQ] {ns_path} 双优先级队列锚点未全匹配，跳过")
             if ns_changed:
