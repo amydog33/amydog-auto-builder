@@ -21,7 +21,7 @@ def patch_xray_lightweight_tcp_v581():
     stack_path = os.path.join(os.path.dirname(tcplw_path), "stack.go")
     with open(stack_path, "r", encoding="utf-8") as f:
         st_code = f.read()
-    already_patched = "[XRAY-TCPLW-V5.9.12]" in code
+    already_patched = "[XRAY-TCPLW-V5.9.32]" in code
     if not already_patched and "[XRAY-TCPLW-V" in code:
         raise RuntimeError(f"{tcplw_path} 包含旧版 TCP 补丁，请使用干净的上游源码重建")
 
@@ -57,6 +57,29 @@ def patch_xray_lightweight_tcp_v581():
             "\tlingered  bool\n"
             "\tlastRxAt time.Time\n"
             "}",
+        ),
+        (
+            "\t\ttimedAt:         time.Now(),\n\t\tretransmitTicks: tcpRetransmitTicks,\n\t}",
+            "\t\ttimedAt:         time.Now(),\n"
+            "\t\tretransmitTicks: tcpRetransmitTicks,\n"
+            "\t}\n"
+            "\tif s.stamps {\n"
+            "\t\t// [XRAY-TCPLW-V5.9.32] 远端高延迟隧道初始 SYN RTO 设为 800ms，避免 >300ms 节点建连误触发重传并破坏 SRTT 采样\n"
+            "\t\tc.retransmitTicks = 8\n"
+            "\t}",
+        ),
+        (
+            "\tif !c.recovering && c.sndUna != c.sndNxt && (len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3) {",
+            "\tlossSignal := len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3\n"
+            "\tif c.stack.stamps {\n"
+            "\t\t// [WARP-SPEED-V5.9.32] 远端隧道遵循 RFC 6675 三段门限，避免 1~2 个 UDP 乱序包立即把 cwnd 砍半\n"
+            "\t\tvar sackedBytes uint32\n"
+            "\t\tfor _, b := range c.sacked {\n"
+            "\t\t\tsackedBytes += b[1] - b[0]\n"
+            "\t\t}\n"
+            "\t\tlossSignal = c.dupAcks >= 3 || len(c.sacked) >= 3 || sackedBytes >= 3*uint32(c.mss)\n"
+            "\t}\n"
+            "\tif !c.recovering && c.sndUna != c.sndNxt && lossSignal {",
         ),
         # 9) 平滑唤醒写协程（避免 4MB 窗口等到空一半 2MB 才唤醒）
         (
@@ -174,8 +197,12 @@ func wakeStalledWGTCPConns() {
 			// 出站/建连中连接：恢复起步窗口并立刻重传，换口后无需慢爬
 			c.stalled = 0
 			c.recovering = false
-			if c.retransmitTicks > tcpRetransmitTicks {
-				c.retransmitTicks = tcpRetransmitTicks
+			resetTicks := tcpRetransmitTicks
+			if c.stack.stamps {
+				resetTicks = max(8, c.answerTicks())
+			}
+			if c.retransmitTicks > resetTicks {
+				c.retransmitTicks = resetTicks
 			}
 			if !c.established {
 				c.sendSyn()

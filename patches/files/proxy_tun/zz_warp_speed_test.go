@@ -110,3 +110,67 @@ func TestWARPTCPRemoteRTOStillBacksOff(t *testing.T) {
     default: t.Fatal("RTO backed off without retransmitting")
     }
 }
+
+func TestWARPTCPRemoteHighRTTInitialRTO(t *testing.T) {
+    l := newLink()
+    packets := make(chan []byte, 4)
+    l.out = func(p []byte) { packets <- p }
+    s := &stack{ctx: context.Background(), mtu: 1280, window: tcpLargeWindow, stamps: true, tun: l}
+    f := flow{src: netip.MustParseAddrPort("192.0.2.1:443"), dst: netip.MustParseAddrPort("192.0.2.2:12345")}
+    c := newTCPConn(s, f)
+    if c.retransmitTicks < 8 {
+        t.Fatalf("remote initial retransmitTicks=%d, want >= 8 (800ms)", c.retransmitTicks)
+    }
+    for i := 0; i < 4; i++ {
+        c.tick()
+    }
+    c.mu.Lock()
+    if c.timer != nil { c.timer.Stop() }
+    retrans := c.retransmits
+    timedSet := !c.timedAt.IsZero()
+    c.mu.Unlock()
+    if retrans != 0 || !timedSet {
+        t.Fatalf("spurious SYN retransmit at 400ms on high-RTT tunnel: retransmits=%d timedSet=%v", retrans, timedSet)
+    }
+    select {
+    case <-packets:
+        t.Fatal("unexpected SYN retransmit emitted before 800ms")
+    default:
+    }
+}
+
+func TestWARPTCPRemoteSingleReorderedSACKDoesNotHalveCwnd(t *testing.T) {
+    s := &stack{mtu: 1280, window: tcpLargeWindow, stamps: true}
+    f := flow{src: netip.MustParseAddrPort("192.0.2.1:443"), dst: netip.MustParseAddrPort("192.0.2.2:12345")}
+    c := newTCPConn(s, f)
+    c.synchronize(segment{seq: 100, window: 65535})
+    c.established = true
+    c.sack = true
+    c.sndNxt = c.sndUna + uint32(5*c.mss)
+    beforeCwnd := c.cwnd
+
+    sack1 := make([]byte, 8)
+    binary.BigEndian.PutUint32(sack1[0:4], c.sndUna+uint32(c.mss))
+    binary.BigEndian.PutUint32(sack1[4:8], c.sndUna+uint32(2*c.mss))
+    opt1 := append([]byte{5, 10}, sack1...)
+
+    c.mu.Lock()
+    c.receive(segment{seq: c.rcvNxt, ack: c.sndUna, flags: tcpAck, window: 65535, options: opt1})
+    if c.recovering || c.cwnd != beforeCwnd {
+        c.mu.Unlock()
+        t.Fatalf("single reordered SACK wrongly cut cwnd: recovering=%v cwnd=%d before=%d", c.recovering, c.cwnd, beforeCwnd)
+    }
+
+    sack3 := make([]byte, 8)
+    binary.BigEndian.PutUint32(sack3[0:4], c.sndUna+uint32(c.mss))
+    binary.BigEndian.PutUint32(sack3[4:8], c.sndUna+uint32(4*c.mss))
+    opt3 := append([]byte{5, 10}, sack3...)
+    c.receive(segment{seq: c.rcvNxt, ack: c.sndUna, flags: tcpAck, window: 65535, options: opt3})
+    recovering := c.recovering
+    afterCwnd := c.cwnd
+    c.mu.Unlock()
+    if !recovering || afterCwnd >= beforeCwnd {
+        t.Fatalf("expected >=3 SACKed segments to trigger fast recovery: recovering=%v cwnd=%d before=%d", recovering, afterCwnd, beforeCwnd)
+    }
+}
+
