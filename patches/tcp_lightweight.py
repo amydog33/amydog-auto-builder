@@ -21,15 +21,15 @@ def patch_xray_lightweight_tcp_v581():
     stack_path = os.path.join(os.path.dirname(tcplw_path), "stack.go")
     with open(stack_path, "r", encoding="utf-8") as f:
         st_code = f.read()
-    already_patched = "[XRAY-TCPLW-V5.9.34]" in code
+    already_patched = "[XRAY-TCPLW-V5.9.35]" in code
     if not already_patched and "[XRAY-TCPLW-V" in code:
         raise RuntimeError(f"{tcplw_path} 包含旧版 TCP 补丁，请使用干净的上游源码重建")
 
     replacements = [
         # 远端高 BDP 隧道激进加速：4MB/8MB 窗口 + 48*MSS 起步 + 类 CUBIC 0.75x 柔和退避与加速追窗，本地 TUN 保持上游行为。
-        ("\ttcpWindow = 256 << 10", "\ttcpWindow = 4 << 20 // [XRAY-TCPLW-V5.9.34] 256KB -> 4MB"),
-        ("\ttcpLargeWindow = 1 << 20", "\ttcpLargeWindow = 8 << 20 // [XRAY-TCPLW-V5.9.34] 1MB -> 8MB"),
-        ("\ttcpWindowShift = 5", "\ttcpWindowShift = 7 // [XRAY-TCPLW-V5.9.34] 5 -> 7 (max 8MB)"),
+        ("\ttcpWindow = 256 << 10", "\ttcpWindow = 4 << 20 // [XRAY-TCPLW-V5.9.35] 256KB -> 4MB"),
+        ("\ttcpLargeWindow = 1 << 20", "\ttcpLargeWindow = 8 << 20 // [XRAY-TCPLW-V5.9.35] 1MB -> 8MB"),
+        ("\ttcpWindowShift = 5", "\ttcpWindowShift = 7 // [XRAY-TCPLW-V5.9.35] 5 -> 7 (max 8MB)"),
         ("\ttcpHeld = 1024", "\ttcpHeld = 4096 // [XRAY-TCPLW-V5.9.0] 1024 -> 4096"),
         (
             "\tc.cwnd = tcpStart * uint32(c.mss)",
@@ -105,16 +105,25 @@ def patch_xray_lightweight_tcp_v581():
             "\tc.ssthresh = max(min(c.cwnd, c.sndNxt-c.sndUna)/2, 2*uint32(c.mss))\n"
             "\tif c.stack.stamps {\n"
             "\t\t// [WARP-SPEED-V5.9.34] 远端隧道类 CUBIC 0.75x 柔和退避，避免单次丢包腰斩吞吐\n"
-            "\t\tbase := min(c.cwnd, max(c.sndNxt-c.sndUna, c.cwnd*3/4))\n"
-            "\t\tc.ssthresh = max(base*3/4, 8*uint32(c.mss))\n"
+            "\t\tc.ssthresh = max(c.cwnd*3/4, 8*uint32(c.mss))\n"
             "\t}",
         ),
         (
+            "\t\t\t\tssthresh, recovering := c.ssthresh, c.recovering\n"
+            "\t\t\t\tc.congested()\n"
+            "\t\t\t\tif recovering {\n"
+            "\t\t\t\t\tc.ssthresh = ssthresh\n"
+            "\t\t\t\t}\n"
             "\t\t\t\tc.cwnd, c.lost = uint32(c.mss), c.sndNxt",
+            "\t\t\t\tssthresh, recovering := c.ssthresh, c.recovering\n"
             "\t\t\t\tprevCwnd := c.cwnd\n"
+            "\t\t\t\tc.congested()\n"
+            "\t\t\t\tif recovering {\n"
+            "\t\t\t\t\tc.ssthresh = ssthresh\n"
+            "\t\t\t\t}\n"
             "\t\t\t\tc.cwnd, c.lost = uint32(c.mss), c.sndNxt\n"
             "\t\t\t\tif c.stack.stamps {\n"
-            "\t\t\t\t\t// [WARP-SPEED-V5.9.34] RTO 后保留最低 4*MSS / cwnd/4，避免跌回单包龟速恢复\n"
+            "\t\t\t\t\t// [WARP-SPEED-V5.9.34] RTO 后保留最低 4*MSS / prevCwnd/4，避免跌回单包龟速恢复\n"
             "\t\t\t\t\tc.cwnd = min(c.ssthresh, max(4*uint32(c.mss), prevCwnd/4))\n"
             "\t\t\t\t}",
         ),
