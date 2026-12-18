@@ -534,21 +534,6 @@ def patch_warp_suite(
 \tif c == nil {''',
                         '''func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
 \t// [WG-BIND-SUITE-V5.9.37]
-\tb.mu.Lock()
-\tc := b.PacketConn
-\tctx := b.ctx
-\thealDevice := b.healDevice
-\tchained := isWGChainedConn(c)
-\tneedRebind := false
-\trebindReason := ""
-\tdropForBackoff := false
-\tneedDataHeal := false
-\thealLog := ""
-\tisTrickleTrigger := false
-\tisScheduledRotate := false
-\tvar backoffWakeDelay time.Duration
-\tvar backoffWakeClose chan struct{}
-\tnow := time.Now()
 \tisHandshake := false
 \tisData := false
 \tpayloadPkts := 0
@@ -562,8 +547,37 @@ def patch_warp_suite(
 \t\t\t}
 \t\t}
 \t}
+\tvar c net.PacketConn
+\tvar ctx context.Context
+\tvar healDevice *wgdevice.Device
+\tneedRebind := false
+\trebindReason := ""
+\tdropForBackoff := false
+\tneedDataHeal := false
+\thealLog := ""
+\tisTrickleTrigger := false
+\tisScheduledRotate := false
+\tvar backoffWakeDelay time.Duration
+\tvar backoffWakeClose chan struct{}
 
-\tif c != nil && !chained && isHandshake {
+\tref := b.connRef.Load()
+\tif !isHandshake && ref != nil && ref.pc != nil && ref.chained {
+\t\tc = ref.pc
+\t} else {
+\t\tb.mu.Lock()
+\t\tc = b.PacketConn
+\t\tctx = b.ctx
+\t\thealDevice = b.healDevice
+\t\tref = b.connRef.Load()
+\t\tchained := false
+\t\tif ref != nil && ref.pc == c {
+\t\t\tchained = ref.chained
+\t\t} else {
+\t\t\tchained = isWGChainedConn(c)
+\t\t}
+\t\tnow := time.Now()
+
+\t\tif c != nil && !chained && isHandshake {
 \t\tif !b.backoffUntil.IsZero() && now.Before(b.backoffUntil) {
 \t\t\tdropForBackoff = true
 \t\t} else if !b.rebinding {
@@ -760,7 +774,8 @@ def patch_warp_suite(
 \t\t\t}
 \t\t}
 \t}
-\tb.mu.Unlock()
+\t\tb.mu.Unlock()
+\t}
 
 \tif backoffWakeDelay > 0 && backoffWakeClose != nil {
 \t\t// [V5.9.0] 消除 25s 握手恢复空窗：退避到期后主动触发新端口握手，无需傻等下一轮 5s 原生定时器
@@ -1056,8 +1071,9 @@ func tuneWGUDPBuf(c net.PacketConn) {
 \t\tSetWriteBuffer(int) error
 \t}
 \tif s, ok := c.(bufSetter); ok {
-\t\t_ = s.SetReadBuffer(4 * 1024 * 1024)
-\t\t_ = s.SetWriteBuffer(4 * 1024 * 1024)
+\t\t// [V5.9.46] 借鉴 mihomo/wireguard-go 实践，将 UDP Socket 收发缓冲提升至 7 MiB 吸收突发批包零尾丢
+\t\t_ = s.SetReadBuffer(7 * 1024 * 1024)
+\t\t_ = s.SetWriteBuffer(7 * 1024 * 1024)
 \t}
 }
 
@@ -2464,14 +2480,32 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\t\treturn &net.OpError{Op: \"dial\", Err: err}\n"
                         "\t\t}\n"
                         "\t\tpromoteWin := func(winIdx int) {\n"
-                        "\t\t\tif winIdx <= 0 || !acceptV4 || !acceptV6 {\n"
+                        "\t\t\tif winIdx <= 0 || winIdx >= len(addrs) {\n"
                         "\t\t\t\treturn\n"
                         "\t\t\t}\n"
-                        "\t\t\tpromoted := make([]string, 0, len(addrs))\n"
-                        "\t\t\tpromoted = append(promoted, addrs[winIdx].Addr().String())\n"
+                        "\t\t\tpromoted := make([]string, 0, len(addrs)+4)\n"
+                        "\t\t\tseen := make(map[string]struct{}, len(addrs)+4)\n"
+                        "\t\t\twinIP := addrs[winIdx].Addr().String()\n"
+                        "\t\t\tpromoted = append(promoted, winIP)\n"
+                        "\t\t\tseen[winIP] = struct{}{}\n"
                         "\t\t\tfor j, ap := range addrs {\n"
-                        "\t\t\t\tif j != winIdx {\n"
-                        "\t\t\t\t\tpromoted = append(promoted, ap.Addr().String())\n"
+                        "\t\t\t\tif j == winIdx {\n"
+                        "\t\t\t\t\tcontinue\n"
+                        "\t\t\t\t}\n"
+                        "\t\t\t\ts := ap.Addr().String()\n"
+                        "\t\t\t\tif _, ok := seen[s]; !ok {\n"
+                        "\t\t\t\t\tpromoted = append(promoted, s)\n"
+                        "\t\t\t\t\tseen[s] = struct{}{}\n"
+                        "\t\t\t\t}\n"
+                        "\t\t\t}\n"
+                        "\t\t\tif !acceptV4 || !acceptV6 {\n"
+                        "\t\t\t\tif prev, _, hit := tnet.lookupStaleCache(host); hit {\n"
+                        "\t\t\t\t\tfor _, s := range prev {\n"
+                        "\t\t\t\t\t\tif _, ok := seen[s]; !ok {\n"
+                        "\t\t\t\t\t\t\tpromoted = append(promoted, s)\n"
+                        "\t\t\t\t\t\t\tseen[s] = struct{}{}\n"
+                        "\t\t\t\t\t\t}\n"
+                        "\t\t\t\t\t}\n"
                         "\t\t\t\t}\n"
                         "\t\t\t}\n"
                         "\t\t\ttnet.cache.Cache(host, promoted, 180)\n"

@@ -603,71 +603,71 @@ def patch_dns_and_wg_domain_v585():
 
 
 def patch_wg_sockopt_v595():
-    # [WG-V5.9.5-UPGRADED] Windows 出站 UDP Socket 创建即直设 4MB Winsock 收发缓冲，彻底免疫默认 64KB 丢包
+    # [WG-V5.9.46] 全平台出站 UDP Socket 创建即直设 7MB 收发缓冲（借鉴 mihomo/wireguard-go），消除高频突发丢包
     so_path = os.path.join("transport", "internet", "sockopt_windows.go")
     if os.path.exists(so_path):
         with open(so_path, "r", encoding="utf-8") as f:
             scode = f.read()
         if "[WG-SOCKOPT-V5.9.5]" in scode:
-            print(f"  ✔ [WARP/Sockopt-V5.9.5] {so_path} 已包含 4MB UDP 缓冲注入 (幂等跳过)")
+            print(f"  ✔ [WARP/Sockopt-V5.9.46] {so_path} 已包含 7MB UDP 缓冲注入 (幂等跳过)")
         else:
             anchor = "func applyOutboundSocketOptions(network string, address string, fd uintptr, config *SocketConfig) error {"
             if anchor in scode:
                 inject = (
                     anchor
                     + "\n\tif isUDPSocket(network) {\n"
-                    + "\t\t// [WG-SOCKOPT-V5.9.5] Force 4MB Winsock UDP buffer at socket creation\n"
-                    + "\t\t_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024)\n"
-                    + "\t\t_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)\n"
+                    + "\t\t// [WG-SOCKOPT-V5.9.5] Force 7MB Winsock UDP buffer at socket creation\n"
+                    + "\t\t_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 7*1024*1024)\n"
+                    + "\t\t_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 7*1024*1024)\n"
                     + "\t}"
                 )
                 scode = scode.replace(anchor, inject, 1)
                 with open(so_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(scode)
-                print(f"  ✔ [WARP/Sockopt-V5.9.5] 已为 {so_path} 注入出站 UDP 4MB Winsock 缓冲")
+                print(f"  ✔ [WARP/Sockopt-V5.9.46] 已为 {so_path} 注入出站 UDP 7MB Winsock 缓冲")
 
-    # 借鉴 Sing-box/Linux 社区实践: Linux 出站 UDP 也设置 4MB 缓冲，消除默认 212KB 瞬时突发丢包
+    # 借鉴 mihomo/wireguard-go 实践: Linux 出站 UDP 设置 7MB 缓冲，消除高频突发丢包
     so_linux_path = os.path.join("transport", "internet", "sockopt_linux.go")
     if os.path.exists(so_linux_path):
         with open(so_linux_path, "r", encoding="utf-8") as f:
             lcode = f.read()
         if "[WG-SOCKOPT-V5.9.5]" in lcode:
-            print(f"  ✔ [WARP/Sockopt-Linux] {so_linux_path} 已包含 4MB UDP 缓冲注入 (幂等跳过)")
+            print(f"  ✔ [WARP/Sockopt-Linux] {so_linux_path} 已包含 7MB UDP 缓冲注入 (幂等跳过)")
         else:
             anchor = "func applyOutboundSocketOptions(network string, address string, fd uintptr, config *SocketConfig) error {"
             if anchor in lcode:
                 linject = (
                     anchor
                     + "\n\tif network == \"udp\" || network == \"udp4\" || network == \"udp6\" {\n"
-                    + "\t\t// [WG-SOCKOPT-V5.9.5] Force 4MB Linux UDP socket buffer\n"
-                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024)\n"
-                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)\n"
+                    + "\t\t// [WG-SOCKOPT-V5.9.5] Force 7MB Linux UDP socket buffer\n"
+                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 7*1024*1024)\n"
+                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 7*1024*1024)\n"
                     + "\t}"
                 )
                 lcode = lcode.replace(anchor, linject, 1)
                 with open(so_linux_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(lcode)
-                print(f"  ✔ [WARP/Sockopt-Linux] 已为 {so_linux_path} 注入出站 UDP 4MB 缓冲")
+                print(f"  ✔ [WARP/Sockopt-Linux] 已为 {so_linux_path} 注入出站 UDP 7MB 缓冲")
 
-    # 借鉴 Sing-box/Darwin 实践: macOS 出站 UDP 也设置 4MB 缓冲
+    # 借鉴 mihomo/wireguard-go 实践: Darwin 出站 UDP 设置 7MB 缓冲
     so_darwin_path = os.path.join("transport", "internet", "sockopt_darwin.go")
     if os.path.exists(so_darwin_path):
         with open(so_darwin_path, "r", encoding="utf-8") as f:
             dcode = f.read()
         if "[WG-SOCKOPT-V5.9.5]" in dcode:
-            print(f"  ✔ [WARP/Sockopt-Darwin] {so_darwin_path} 已包含 4MB UDP 缓冲注入 (幂等跳过)")
+            print(f"  ✔ [WARP/Sockopt-Darwin] {so_darwin_path} 已包含 7MB UDP 缓冲注入 (幂等跳过)")
         else:
             anchor = "func applyOutboundSocketOptions(network string, address string, fd uintptr, config *SocketConfig) error {"
             if anchor in dcode:
                 dinject = (
                     anchor
                     + "\n\tif network == \"udp\" || network == \"udp4\" || network == \"udp6\" {\n"
-                    + "\t\t// [WG-SOCKOPT-V5.9.5] Force 4MB Darwin UDP socket buffer\n"
-                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024)\n"
-                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)\n"
+                    + "\t\t// [WG-SOCKOPT-V5.9.5] Force 7MB Darwin UDP socket buffer\n"
+                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 7*1024*1024)\n"
+                    + "\t\t_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 7*1024*1024)\n"
                     + "\t}"
                 )
                 dcode = dcode.replace(anchor, dinject, 1)
                 with open(so_darwin_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(dcode)
-                print(f"  ✔ [WARP/Sockopt-Darwin] 已为 {so_darwin_path} 注入出站 UDP 4MB 缓冲")
+                print(f"  ✔ [WARP/Sockopt-Darwin] 已为 {so_darwin_path} 注入出站 UDP 7MB 缓冲")
