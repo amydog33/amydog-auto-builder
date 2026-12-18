@@ -15,4 +15,12 @@
 2. 直接原地修改对应文件并同步递增 patch.py 的 PATCH_VERSION，不要输出补丁脚本，不要动 .github/workflows/，不要建前端文件。
 3. 改完后只用 3 句话汇报改了什么，立刻停止。
 4. package.json 已锁定为深色背景 3000 端口防空转保活，与 Xray 核心补丁 100% 解耦，严禁任何情况下的修改（不得改回白底、不得增删脚本或引入业务代码）。
+5. 后续任何优化严禁破坏或回退下方「不可回退的已验证基线」，除非用户明确要求调整对应机制。
+
+## 不可回退的已验证基线（V5.9.37 实测流畅锁定，严禁退化）
+1. **握手波次防早产换口与退避保护（`patches/warp_suite.py`）**：`Send()` 遇到 Type 1 握手时必须在 `isWaveInFlight`（`hsStartAt < 4.5s`）期间禁止累加 `hsStreak`，防止 Wave 2 抢通误把首轮计成 `streak=2` 导致启动 2 秒强切端口与 12 秒静默退避；`hsStreak == 2` 换口冷却不得低于 6s。
+2. **真实黑洞断流自愈防流媒体误杀（`patches/warp_suite.py`）**：严禁恢复按发收包比例触发的 `ratioTrickle`；`[WG-DATA-HEAL]`（2.8s）与 `[WG-TRICKLE-HEAL]`（5s）只要近期有有效下行载荷或收包（`wRx >= 1`），绝不允许触发换口重连，彻底杜绝油管/视频流突发 ACK 被误判黑洞。
+3. **禁止 Type 4 数据包重复发包（`patches/warp_suite.py`）**：保持禁用 `maybeScheduleSmallDup` 重复发包机制，避免触发 WireGuard 远端 anti-replay 丢弃与发包互斥锁竞争。
+4. **64 包批处理 + 2048 队列 + 45ms RFC 8305 DNS（`patches/warp_suite.py`）**：保持 `BatchSize() = 64`、`netTunQueue = 2048`、`priPackets = 256`（仅 DNS:53/ICMP/无载荷非FIN|RST控制包走高优，普通 UDP/QUIC 严格 FIFO）及双栈 DNS 45ms 补等上限。
+5. **高 BDP TCP 抗乱序与柔和退避（`patches/tcp_lightweight.py` + `zz_warp_speed_test.go`）**：保持 Remote 隧道 4MB/8MB 窗口、48 MSS 起步、500ms 初始 SYN RTO、4x/1/8 追窗、0.75x 类 CUBIC 退避（RTO 保底 4 MSS）；**开启 SACK 时严禁单包乱序或 `dupAcks >= 2` 触发减窗**，必须至少 2 个独立缺段或累计 `>=2*MSS` 才进入快恢复（后续只允许进一步放宽乱序容忍，严禁改严或回退腰斩策略）。
 
