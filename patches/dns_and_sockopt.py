@@ -2,7 +2,7 @@ import os
 
 
 def patch_dns_and_wg_domain_v585():
-    # A) app/dns/nameserver_udp.go: UDP DNS 650ms / 1500ms 自动补发（正常 206ms 返回零额外包，丢包 0.86s 自愈，不再等 4s 回退国内污染 DNS）
+    # A) app/dns/nameserver_udp.go: UDP DNS 500ms / 1200ms 自动补发（正常 ~300ms 返回零额外包，丢包 0.5s 触发补发自愈，不再等 4s 回退国内污染 DNS）
     udp_dns_path = os.path.join("app", "dns", "nameserver_udp.go")
     if os.path.exists(udp_dns_path):
         with open(udp_dns_path, "r", encoding="utf-8") as f:
@@ -59,12 +59,12 @@ def patch_dns_and_wg_domain_v585():
                 ),
                 (
                     "\t\ts.udpServer.Dispatch(toDnsContext(ctx, s.address.String()), *s.address, b)",
-                    "\t\t// [WG-DNS-RETRY-V5.9.8] [WG-DNS-RETRY-V5.8.5] UDP DNS 丢包 650ms/1500ms 自动补发 + 15s 重复回包去重\n"
+                    "\t\t// [WG-DNS-RETRY-V5.9.8] [WG-DNS-RETRY-V5.8.5] UDP DNS 丢包 500ms/1200ms 自动补发 + 15s 重复回包去重\n"
                     "\t\tretryMsg := req.msg\n"
                     "\t\treqID := req.msg.ID\n"
                     "\t\ts.udpServer.Dispatch(toDnsContext(ctx, s.address.String()), *s.address, b)\n"
                     "\t\tgo func(qctx context.Context, id uint16, msg *dnsmessage.Message) {\n"
-                    "\t\t\tfor _, wait := range [...]time.Duration{650 * time.Millisecond, 850 * time.Millisecond} {\n"
+                    "\t\t\tfor _, wait := range [...]time.Duration{500 * time.Millisecond, 700 * time.Millisecond} {\n"
                     "\t\t\t\tt := time.NewTimer(wait)\n"
                     "\t\t\t\tselect {\n"
                     "\t\t\t\tcase <-qctx.Done():\n"
@@ -91,7 +91,7 @@ def patch_dns_and_wg_domain_v585():
                 ucode = ucode.replace(old_u, new_u, 1)
             with open(udp_dns_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(ucode)
-            print(f"  ✔ [WARP/DNS-V5.9.8] 已为 {udp_dns_path} 注入 UDP DNS 650ms/1500ms 补发 + 15s 重复回包去重")
+            print(f"  ✔ [WARP/DNS-V5.9.8] 已为 {udp_dns_path} 注入 UDP DNS 500ms/1200ms 补发 + 15s 重复回包去重")
 
     # B) proxy/wireguard/client.go: PreserveTargetDomain + 8s 建连保底 + bind.ctx 生命周期隔离 + Stats 4MB UDP Buffer 透传
     wg_client_path = os.path.join("proxy", "wireguard", "client.go")
@@ -385,7 +385,7 @@ def patch_dns_and_wg_domain_v585():
                 f.write(ncode)
             print(f"  ✔ [DNS/Cached-V5.9.22] 已为 {nc_path} 注入 DoChan 并发隔离与仅正向 0ms 乐观缓存刷新")
 
-    # F) transport/internet/dialer.go + happy_eyeballs.go: 借鉴 sing-box 默认 RFC 8305 (250ms/4并发) 多 IP TCP 竞速与首连胜出即刻返回
+    # F) transport/internet/dialer.go + happy_eyeballs.go: 借鉴 sing-box 默认 RFC 8305 (120ms/4并发) 多 IP TCP 竞速与首连胜出即刻返回
     dialer_path = os.path.join("transport", "internet", "dialer.go")
     he_path = os.path.join("transport", "internet", "happy_eyeballs.go")
     if os.path.exists(dialer_path) and os.path.exists(he_path):
@@ -396,7 +396,7 @@ def patch_dns_and_wg_domain_v585():
         else:
             old_dl = "\t\t} else if sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.TryDelayMs == 0 || sockopt.HappyEyeballs.MaxConcurrentTry == 0 || len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {"
             new_dl = (
-                "\t\t// [HE-AUTO-V5.9.22] 解析出多 IP 时即使未配置 HappyEyeballs JSON 也自动触发 250ms/4 并发 RFC 8305 竞速，避免单 IP 随机踩中黑洞/卡死 IPv6\n"
+                "\t\t// [HE-AUTO-V5.9.22] 解析出多 IP 时即使未配置 HappyEyeballs JSON 也自动触发 120ms/4 并发 RFC 8305 竞速，避免单 IP 随机踩中黑洞/卡死 IPv6\n"
                 "\t\t} else if len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {"
             )
             if old_dl not in dlcode:
@@ -509,7 +509,7 @@ def patch_dns_and_wg_domain_v585():
                 "\t}\n\n"
                 "\tprioritizeIPv6 := sockopt != nil && sockopt.DomainStrategy.PreferIP6() && !sockopt.DomainStrategy.PreferIP4()\n"
                 "\tinterleave := uint32(1)\n"
-                "\ttryDelayMs := 250 * time.Millisecond\n"
+                "\ttryDelayMs := 120 * time.Millisecond\n"
                 "\tmaxConcurrentTry := uint32(4)\n"
                 "\tif sockopt != nil && sockopt.HappyEyeballs != nil {\n"
                 "\t\tprioritizeIPv6 = sockopt.HappyEyeballs.PrioritizeIpv6\n"
