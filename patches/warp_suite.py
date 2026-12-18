@@ -204,8 +204,8 @@ def patch_warp_suite(
             with open(bind_path, "r", encoding="utf-8") as f:
                 bind_code = f.read()
 
-            if "[WG-BIND-SUITE-V5.9.32]" in bind_code:
-                print(f"  ✔ [WARP/BindSuite] {bind_path} 已包含 V5.9.32 自适应高RTT握手竞速/批处理/零分配缓存/无锁快路径 (幂等跳过)")
+            if "[WG-BIND-SUITE-V5.9.36]" in bind_code:
+                print(f"  ✔ [WARP/BindSuite] {bind_path} 已包含 V5.9.36 握手防早产退避/真实黑洞断流自愈/自适应竞速 (幂等跳过)")
             else:
                 if any(m in bind_code for m in ("[WG-REBIND]", "[WG-JUNK]", "tuneWGUDPBuf", "[WG-OBFS]", "[WG-BIND-SUITE")):
                     raise RuntimeError(
@@ -475,6 +475,7 @@ def patch_warp_suite(
 \t\t\t\t\t\t}
 \t\t\t\t\t}
 \t\t\t\t\tb.hsStreak = 0
+\t\t\t\t\tb.hsStartAt = time.Time{}
 \t\t\t\t\tb.backoffStage = 0
 \t\t\t\t\tb.backoffUntil = time.Time{}
 \t\t\t\t\tb.rebindAfterBackoff = false
@@ -524,7 +525,7 @@ def patch_warp_suite(
 
 \tif c == nil {''',
                         '''func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
-\t// [WG-BIND-SUITE-V5.9.32]
+\t// [WG-BIND-SUITE-V5.9.36]
 \tb.mu.Lock()
 \tc := b.PacketConn
 \tctx := b.ctx
@@ -558,7 +559,11 @@ def patch_warp_suite(
 \t\tif !b.backoffUntil.IsZero() && now.Before(b.backoffUntil) {
 \t\t\tdropForBackoff = true
 \t\t} else if !b.rebinding {
-\t\t\tb.hsStreak++
+\t\t\tisWaveInFlight := !b.hsStartAt.IsZero() && now.Sub(b.hsStartAt) < 4500*time.Millisecond
+\t\t\tif !isWaveInFlight {
+\t\t\t\tb.hsStreak++
+\t\t\t\tb.hsStartAt = now
+\t\t\t}
 \t\t\ttrickleDue := !b.trickleHealAt.IsZero() && now.Sub(b.trickleHealAt) < 6*time.Second
 \t\t\tb.trickleHealAt = time.Time{}
 \t\t\tif wgEnableRebind && b.rebindAfterBackoff {
@@ -598,7 +603,7 @@ def patch_warp_suite(
 \t\t\t\tbackoffWakeClose = b.closeCh
 \t\t\t\t_ = b.ewmaHealth.RecordFailure(now)
 \t\t\t\terrors.LogWarning(context.Background(), "[WG-BACKOFF] confirmed cooldown after 2 race cycles (stage "+strconv.Itoa(stage)+"), silent wait ", d)
-\t\t\t} else if wgEnableRebind && b.hsStreak == 2 && (b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 4*time.Second) {
+\t\t\t} else if wgEnableRebind && b.hsStreak == 2 && (b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 6*time.Second) {
 \t\t\t\tneedRebind = true
 \t\t\t\trebindReason = "[WG-REBIND] handshake cycle missed (streak=" + strconv.Itoa(b.hsStreak) + "), switched to new local UDP port"
 \t\t\t\tb.rebinding = true
@@ -656,8 +661,10 @@ def patch_warp_suite(
 \t\t\t\t} else if b.healFalseStreak >= 2 {
 \t\t\t\t\thealCooldown = 150 * time.Second
 \t\t\t\t}
+\t\t\t\thasRecentPayload := !b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) <= 2800*time.Millisecond
 \t\t\t\tif b.txUnacked >= pktNeed && !b.firstUnackedAt.IsZero() &&
 \t\t\t\t\tnow.Sub(b.firstUnackedAt) >= durNeed &&
+\t\t\t\t\t!hasRecentPayload &&
 \t\t\t\t\t(b.lastHealAt.IsZero() || now.Sub(b.lastHealAt) >= healCooldown) {
 \t\t\t\t\tb.lastHealAt = now
 \t\t\t\t\tb.txUnacked = 0
@@ -689,10 +696,11 @@ def patch_warp_suite(
 \t\t\t\t\t\tbtRx, btMissed, btLossPct, btFresh := wgdevice.GetRxLossSnapshot(healDevice)
 \t\t\t\t\t\tuploadHealthy := btFresh && btRx >= 6 && btLossPct < 35
 \t\t\t\t\t\tsevereAuthDrop := btFresh && (btRx+btMissed) >= 60 && ((btLossPct >= 88 && btRx < 16) || btLossPct >= 93)
-\t\t\t\t\t\tratioTrickle := !uploadHealthy && !(btFresh && btRx >= 12 && btLossPct < 88) && wRx >= 1 && ((wTx >= 24 && wRx*12 < wTx) || (wTx >= 12 && wRx == 1))
-\t\t\t\t\t\tif severeAuthDrop || ratioTrickle {
+\t\t\t\t\t\thasRecentPayload := !b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) <= 5*time.Second
+\t\t\t\t\t\ttrueBlackhole := !hasRecentPayload && wRx == 0 && wTx >= 36
+\t\t\t\t\t\tif severeAuthDrop || trueBlackhole {
 \t\t\t\t\t\t\tb.trickleBadHits++
-\t\t\t\t\t\t} else if btFresh || wRx >= 2 {
+\t\t\t\t\t\t} else if btFresh || wRx >= 1 || hasRecentPayload {
 \t\t\t\t\t\t\tb.trickleBadHits = 0
 \t\t\t\t\t\t}
 \t\t\t\t\t\ttrickleCooldown := 60 * time.Second
@@ -701,7 +709,7 @@ def patch_warp_suite(
 \t\t\t\t\t\t} else if b.trickleStreak >= 2 {
 \t\t\t\t\t\t\ttrickleCooldown = 240 * time.Second
 \t\t\t\t\t\t}
-\t\t\t\t\t\tif b.trickleBadHits >= 3 && (severeAuthDrop || ratioTrickle) &&
+\t\t\t\t\t\tif b.trickleBadHits >= 3 && (severeAuthDrop || trueBlackhole) &&
 \t\t\t\t\t\t\t(b.lastTrickleHealAt.IsZero() || now.Sub(b.lastTrickleHealAt) >= trickleCooldown) &&
 \t\t\t\t\t\t\t(b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 25*time.Second) {
 \t\t\t\t\t\t\tb.lastTrickleHealAt = now
@@ -720,7 +728,7 @@ def patch_warp_suite(
 \t\t\t\t\t\t\tif severeAuthDrop {
 \t\t\t\t\t\t\t\thealLog = "[WG-TRICKLE-HEAL] BoringTun auth RX loss=" + strconv.Itoa(btLossPct) + "% (rx=" + strconv.FormatUint(btRx, 10) + " miss=" + strconv.FormatUint(btMissed, 10) + "), switching to fresh UDP port"
 \t\t\t\t\t\t\t} else {
-\t\t\t\t\t\t\t\thealLog = "[WG-TRICKLE-HEAL] 2.4s severe trickle/blackhole (tx=" + strconv.Itoa(wTx) + " rx=" + strconv.Itoa(wRx) + "), triggering fresh-port handshake"
+\t\t\t\t\t\t\t\thealLog = "[WG-TRICKLE-HEAL] severe blackhole (tx=" + strconv.Itoa(wTx) + " rx=0), triggering fresh-port handshake"
 \t\t\t\t\t\t\t}
 \t\t\t\t\t\t} else {
 \t\t\t\t\t\t\tif uploadHealthy || (!b.lastTrickleHealAt.IsZero() && now.Sub(b.lastTrickleHealAt) >= 180*time.Second) {
