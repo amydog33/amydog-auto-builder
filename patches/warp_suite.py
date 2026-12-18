@@ -204,8 +204,8 @@ def patch_warp_suite(
             with open(bind_path, "r", encoding="utf-8") as f:
                 bind_code = f.read()
 
-            if "[WG-BIND-SUITE-V5.9.36]" in bind_code:
-                print(f"  ✔ [WARP/BindSuite] {bind_path} 已包含 V5.9.36 握手防早产退避/真实黑洞断流自愈/自适应竞速 (幂等跳过)")
+            if "[WG-BIND-SUITE-V5.9.37]" in bind_code:
+                print(f"  ✔ [WARP/BindSuite] {bind_path} 已包含 V5.9.37 零重复包防重放+RFC8305极速DNS+WAN乱序防误降窗 (幂等跳过)")
             else:
                 if any(m in bind_code for m in ("[WG-REBIND]", "[WG-JUNK]", "tuneWGUDPBuf", "[WG-OBFS]", "[WG-BIND-SUITE")):
                     raise RuntimeError(
@@ -525,7 +525,7 @@ def patch_warp_suite(
 
 \tif c == nil {''',
                         '''func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
-\t// [WG-BIND-SUITE-V5.9.36]
+\t// [WG-BIND-SUITE-V5.9.37]
 \tb.mu.Lock()
 \tc := b.PacketConn
 \tctx := b.ctx
@@ -1374,6 +1374,7 @@ func (b *bind) wgDupWorker(ch <-chan wgDupItem, closeCh <-chan struct{}) {
 }
 
 func (b *bind) maybeScheduleSmallDup(p []byte, addr net.Addr) {
+\treturn // [WG-BIND-V5.9.37] 禁用 Type4 重复包机制，消除 anti-replay 丢包与发包锁争抢
 \tif len(p) <= 32 || addr == nil {
 \t\treturn
 \t}
@@ -2305,7 +2306,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\tif l > 0 && len(addrsV4)+len(addrsV6) > 0 {\n"
                         "\t\t\twaitDur := 35 * time.Millisecond\n"
                         "\t\t\tif len(addrsV4) == 0 {\n"
-                        "\t\t\t\twaitDur = 240 * time.Millisecond\n"
+                        "\t\t\t\twaitDur = 45 * time.Millisecond /* [WG-DNS-FAST-V5.9.37] 缩短单向等待，遵循 RFC 8305 避免拖慢仅纯 v6/v4 网页响应 */\n"
                         "\t\t\t}\n"
                         "\t\t\ttimer := time.NewTimer(waitDur)\n"
                         "\t\t\tselect {\n"

@@ -21,15 +21,15 @@ def patch_xray_lightweight_tcp_v581():
     stack_path = os.path.join(os.path.dirname(tcplw_path), "stack.go")
     with open(stack_path, "r", encoding="utf-8") as f:
         st_code = f.read()
-    already_patched = "[XRAY-TCPLW-V5.9.35]" in code
+    already_patched = "[XRAY-TCPLW-V5.9.37]" in code
     if not already_patched and "[XRAY-TCPLW-V" in code:
         raise RuntimeError(f"{tcplw_path} 包含旧版 TCP 补丁，请使用干净的上游源码重建")
 
     replacements = [
         # 远端高 BDP 隧道激进加速：4MB/8MB 窗口 + 48*MSS 起步 + 类 CUBIC 0.75x 柔和退避与加速追窗，本地 TUN 保持上游行为。
-        ("\ttcpWindow = 256 << 10", "\ttcpWindow = 4 << 20 // [XRAY-TCPLW-V5.9.35] 256KB -> 4MB"),
-        ("\ttcpLargeWindow = 1 << 20", "\ttcpLargeWindow = 8 << 20 // [XRAY-TCPLW-V5.9.35] 1MB -> 8MB"),
-        ("\ttcpWindowShift = 5", "\ttcpWindowShift = 7 // [XRAY-TCPLW-V5.9.35] 5 -> 7 (max 8MB)"),
+        ("\ttcpWindow = 256 << 10", "\ttcpWindow = 4 << 20 // [XRAY-TCPLW-V5.9.37] 256KB -> 4MB"),
+        ("\ttcpLargeWindow = 1 << 20", "\ttcpLargeWindow = 8 << 20 // [XRAY-TCPLW-V5.9.37] 1MB -> 8MB"),
+        ("\ttcpWindowShift = 5", "\ttcpWindowShift = 7 // [XRAY-TCPLW-V5.9.37] 5 -> 7 (max 8MB)"),
         ("\ttcpHeld = 1024", "\ttcpHeld = 4096 // [XRAY-TCPLW-V5.9.0] 1024 -> 4096"),
         (
             "\tc.cwnd = tcpStart * uint32(c.mss)",
@@ -87,15 +87,15 @@ def patch_xray_lightweight_tcp_v581():
             "\tif !c.recovering && c.sndUna != c.sndNxt && (len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3) {",
             "\tlossSignal := len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3\n"
             "\tif c.stack.stamps {\n"
-            "\t\t// [WARP-SPEED-V5.9.34] 大突发要求>=2段SACK防单包抖动误砍半，小尾流(<4*MSS)立即快重传防干等RTO\n"
+            "\t\t// [WARP-SPEED-V5.9.37] SACK开启时仅靠>=2段或>=2*MSS判定真实丢包，非SACK保留3*DupACK，杜绝WAN单包乱序误降窗\n"
             "\t\tif c.sndNxt-c.sndUna < 4*uint32(c.mss) {\n"
-            "\t\t\tlossSignal = len(c.sacked) > 0 || c.dupAcks >= 2\n"
+            "\t\t\tlossSignal = len(c.sacked) > 0 || (!c.sack && c.dupAcks >= 2)\n"
             "\t\t} else {\n"
             "\t\t\tvar sackedBytes uint32\n"
             "\t\t\tfor _, b := range c.sacked {\n"
             "\t\t\t\tsackedBytes += b[1] - b[0]\n"
             "\t\t\t}\n"
-            "\t\t\tlossSignal = c.dupAcks >= 2 || len(c.sacked) >= 2 || sackedBytes >= 2*uint32(c.mss)\n"
+            "\t\t\tlossSignal = (!c.sack && c.dupAcks >= 3) || len(c.sacked) >= 2 || sackedBytes >= 2*uint32(c.mss)\n"
             "\t\t}\n"
             "\t}\n"
             "\tif !c.recovering && c.sndUna != c.sndNxt && lossSignal {",
