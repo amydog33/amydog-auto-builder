@@ -22,5 +22,5 @@
 2. **真实黑洞断流自愈防流媒体误杀（`patches/warp_suite.py`）**：严禁恢复按发收包比例触发的 `ratioTrickle`；`[WG-DATA-HEAL]`（2.8s）与 `[WG-TRICKLE-HEAL]`（5s）只要近期有有效下行载荷或收包（`wRx >= 1`），绝不允许触发换口重连，彻底杜绝油管/视频流突发 ACK 被误判黑洞。
 3. **禁止 Type 4 数据包重复发包（`patches/warp_suite.py`）**：保持禁用 `maybeScheduleSmallDup` 重复发包机制，避免触发 WireGuard 远端 anti-replay 丢弃与发包互斥锁竞争。
 4. **64 包批处理 + 2048 队列 + 45ms RFC 8305 DNS（`patches/warp_suite.py`）**：保持 `BatchSize() = 64`、`netTunQueue = 2048`、`priPackets = 256`（仅 DNS:53/ICMP/无载荷非FIN|RST控制包走高优，普通 UDP/QUIC 严格 FIFO）及双栈 DNS 45ms 补等上限。
-5. **高 BDP TCP 抗乱序与柔和退避（`patches/tcp_lightweight.py` + `zz_warp_speed_test.go`）**：保持 Remote 隧道 4MB/8MB 窗口、48 MSS 起步、500ms 初始 SYN RTO、4x/1/8 追窗、0.75x 类 CUBIC 退避（RTO 保底 4 MSS）；**开启 SACK 时严禁单包乱序或 `dupAcks >= 2` 触发减窗**，必须至少 2 个独立缺段或累计 `>=2*MSS` 才进入快恢复（后续只允许进一步放宽乱序容忍，严禁改严或回退腰斩策略）。
+5. **高 BDP TCP 抗乱序与柔和退避（`patches/tcp_lightweight.py` + `zz_warp_speed_test.go`）**：保持 Remote 隧道 4MB/8MB 窗口、48 MSS 起步、500ms 初始 SYN RTO、4x/1/8 追窗、0.75x 类 CUBIC 退避（RTO 保底 4 MSS）；**开启 SACK 时严禁 1~2 包批处理乱序（`<4*MSS` 需 `>=2` 段/字节，大流量突发需 `>=3` 个独立缺段或 `>=4*MSS`）或 `dupAcks >= 2` 触发减窗**（后续只允许进一步放宽乱序容忍，严禁改严或回退腰斩策略）。
 

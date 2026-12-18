@@ -157,8 +157,8 @@ func TestWARPTCPRemoteSingleReorderedSACKDoesNotHalveCwnd(t *testing.T) {
     c.sndWnd = 65535
     c.rcvAcked = c.rcvNxt
     c.sndBase = c.sndUna
-    c.sndQueue = buf.MergeBytes(nil, make([]byte, 5*c.mss))
-    c.sndNxt = c.sndUna + uint32(5*c.mss)
+    c.sndQueue = buf.MergeBytes(nil, make([]byte, 7*c.mss))
+    c.sndNxt = c.sndUna + uint32(7*c.mss)
     beforeCwnd := c.cwnd
 
     sack1 := make([]byte, 8)
@@ -183,8 +183,21 @@ func TestWARPTCPRemoteSingleReorderedSACKDoesNotHalveCwnd(t *testing.T) {
     binary.BigEndian.PutUint32(sack2[4:8], c.sndUna+uint32(3*c.mss))
     opt2 := append([]byte{5, 10}, sack2...)
     c.acknowledge(segment{seq: c.rcvNxt, ack: c.sndUna, flags: tcpAck, window: 65535, options: opt2})
+    if c.recovering || c.cwnd != beforeCwnd {
+        t.Fatalf("2*MSS reordered burst should not prematurely cut cwnd: recovering=%v cwnd=%d before=%d", c.recovering, c.cwnd, beforeCwnd)
+    }
+
+    sack3 := make([]byte, 8)
+    binary.BigEndian.PutUint32(sack3[0:4], c.sndUna+uint32(4*c.mss))
+    binary.BigEndian.PutUint32(sack3[4:8], c.sndUna+uint32(5*c.mss))
+    c.acknowledge(segment{seq: c.rcvNxt, ack: c.sndUna, flags: tcpAck, window: 65535, options: append([]byte{5, 10}, sack3...)})
+
+    sack4 := make([]byte, 8)
+    binary.BigEndian.PutUint32(sack4[0:4], c.sndUna+uint32(6*c.mss))
+    binary.BigEndian.PutUint32(sack4[4:8], c.sndUna+uint32(7*c.mss))
+    c.acknowledge(segment{seq: c.rcvNxt, ack: c.sndUna, flags: tcpAck, window: 65535, options: append([]byte{5, 10}, sack4...)})
     if !c.recovering || c.cwnd != beforeCwnd*3/4 {
-        t.Fatalf("expected >=2 SACKed segments to trigger 0.75x fast recovery: recovering=%v cwnd=%d want=%d", c.recovering, c.cwnd, beforeCwnd*3/4)
+        t.Fatalf("expected >=3 SACKed segments / >=4*MSS to trigger 0.75x fast recovery: recovering=%v cwnd=%d want=%d", c.recovering, c.cwnd, beforeCwnd*3/4)
     }
 }
 
