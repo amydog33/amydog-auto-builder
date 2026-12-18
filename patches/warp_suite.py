@@ -616,7 +616,7 @@ def patch_warp_suite(
 \t\tif payloadPkts > 0 {
 \t\t\tinBackoff := !b.backoffUntil.IsZero() && now.Before(b.backoffUntil)
 \t\t\thsInFlight := b.hsGen > b.hsAckedGen && !b.hsStartAt.IsZero() && now.Sub(b.hsStartAt) < 4800*time.Millisecond
-\t\t\tpostRebind := !b.lastRebind.IsZero() && now.Sub(b.lastRebind) < 6*time.Second
+\t\t\tpostRebind := !b.lastRebind.IsZero() && now.Sub(b.lastRebind) < 2500*time.Millisecond
 \t\t\tif inBackoff || hsInFlight || postRebind {
 \t\t\t\t// [V5.9.4] 握手退避/竞速/刚换口观察期：仅清零探测计数，绝不自断 Type4 业务流量
 \t\t\t\tb.txUnacked = 0
@@ -657,14 +657,14 @@ def patch_warp_suite(
 \t\t\t\t}
 \t\t\t\tb.lastTxDataAt = now
 \t\t\t\tb.txUnacked += payloadPkts
-\t\t\t\tif b.healFalseStreak > 0 && !b.lastHealAt.IsZero() && now.Sub(b.lastHealAt) >= 300*time.Second {
+\t\t\t\tif b.healFalseStreak > 0 && !b.lastHealAt.IsZero() && now.Sub(b.lastHealAt) >= 60*time.Second {
 \t\t\t\t\tb.healFalseStreak = 0
 \t\t\t\t}
-\t\t\t\thealCooldown := 35 * time.Second
+\t\t\t\thealCooldown := 30 * time.Second
 \t\t\t\tif b.healFalseStreak == 1 {
-\t\t\t\t\thealCooldown = 75 * time.Second
+\t\t\t\t\thealCooldown = 45 * time.Second
 \t\t\t\t} else if b.healFalseStreak >= 2 {
-\t\t\t\t\thealCooldown = 150 * time.Second
+\t\t\t\t\thealCooldown = 60 * time.Second
 \t\t\t\t}
 \t\t\t\thasRecentPayload := !b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) <= 2800*time.Millisecond
 \t\t\t\tif b.txUnacked >= pktNeed && !b.firstUnackedAt.IsZero() &&
@@ -1325,6 +1325,7 @@ func (b *bind) swapLocalUDP(ctx context.Context, logMsg string, notifyRoam bool)
 \t\tb.connRef.Store(&wgConnRef{pc: newConn, chained: isWGChainedConn(newConn), finalMask: b.hasFinalMask})
 \t\tb.portFresh = true
 \t\tb.payloadRxSinceReb = 0
+\t\tb.healFalseStreak = 0
 \t\tnowRot := time.Now()
 \t\tb.lastRebind = nowRot
 \t\tb.portRotateAt = nowRot.Add(time.Duration(720+mrand.IntN(241)) * time.Second)
@@ -1524,12 +1525,29 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t\t}
 \t\tif isValidShadowType2Packet(buf[:n], senderIdx, expectedAddr, raddr) {
 \t\t\tnowWin := time.Now()
+\t\t\treply := make([]byte, n)
+\t\t\tcopy(reply, buf[:n])
 \t\t\tb.mu.Lock()
 \t\t\tif b.PacketConn == nil || b.hsGen != gen || b.hsAckedGen >= gen {
 \t\t\t\tb.mu.Unlock()
 \t\t\t\treturn
 \t\t\t}
 \t\t\t_ = sc.SetReadDeadline(time.Time{})
+\t\t\tshCh := b.shadowType2Ch
+\t\t\tif shCh != nil {
+\t\t\t\tselect {
+\t\t\t\tcase shCh <- wgShadowReply{data: reply, addr: raddr}:
+\t\t\t\tdefault:
+\t\t\t\t\tselect {
+\t\t\t\t\tcase <-shCh:
+\t\t\t\t\tdefault:
+\t\t\t\t\t}
+\t\t\t\t\tselect {
+\t\t\t\t\tcase shCh <- wgShadowReply{data: reply, addr: raddr}:
+\t\t\t\t\tdefault:
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\t}
 \t\t\toldConn := b.PacketConn
 \t\t\tb.PacketConn = sc
 \t\t\tb.connRef.Store(&wgConnRef{pc: sc, chained: isWGChainedConn(sc), finalMask: b.hasFinalMask})
@@ -1555,19 +1573,10 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t\t\tb.trickleRx = 0
 \t\t\tb.trickleBadHits = 0
 \t\t\tb.trickleHealAt = time.Time{}
-\t\t\tshCh := b.shadowType2Ch
 \t\t\tb.mu.Unlock()
 
 \t\t\tadopted = true
-\t\t\treply := make([]byte, n)
-\t\t\tcopy(reply, buf[:n])
-\t\t\tif shCh != nil {
-\t\t\t\tselect {
-\t\t\t\tcase shCh <- wgShadowReply{data: reply, addr: raddr}:
-\t\t\t\tdefault:
-\t\t\t\t}
-\t\t\t}
-\t\t\t// 立刻打断旧 socket 的阻塞 ReadFrom，促使 ReceiveFunc 优先投递 shadowCh 中的 Type 2
+\t\t\t// 立刻打断旧 socket 的阻塞 ReadFrom，促使 ReceiveFunc 优先投递已入队 shadowCh 中的 Type 2
 \t\t\t_ = oldConn.SetReadDeadline(time.Now())
 \t\t\tcloseWGConnDelayed(oldConn, 3*time.Second, closeCh)
 \t\t\tif probeRTT := nowWin.Sub(probeSentAt).Round(time.Millisecond); probeRTT > 0 {
@@ -1617,16 +1626,24 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \t}
 \tshadowWait := 320 * time.Millisecond
 \tif fromDataHeal {
-\t\tshadowWait = 50 * time.Millisecond
-\t} else if primaryFirst {
-\t\tshadowWait = 580 * time.Millisecond
+\t\tshadowWait = 220 * time.Millisecond
 \t\tif ewmaRTT > 0 {
-\t\t\tif dyn := ewmaRTT + 220*time.Millisecond; dyn > shadowWait {
+\t\t\tif dyn := ewmaRTT + 70*time.Millisecond; dyn > shadowWait {
 \t\t\t\tshadowWait = dyn
 \t\t\t}
 \t\t}
-\t\tif shadowWait > 820*time.Millisecond {
-\t\t\tshadowWait = 820 * time.Millisecond
+\t\tif shadowWait > 420*time.Millisecond {
+\t\t\tshadowWait = 420 * time.Millisecond
+\t\t}
+\t} else if primaryFirst {
+\t\tshadowWait = 600 * time.Millisecond
+\t\tif ewmaRTT > 0 {
+\t\t\tif dyn := ewmaRTT + 250*time.Millisecond; dyn > shadowWait {
+\t\t\t\tshadowWait = dyn
+\t\t\t}
+\t\t}
+\t\tif shadowWait > 900*time.Millisecond {
+\t\t\tshadowWait = 900 * time.Millisecond
 \t\t}
 \t} else {
 \t\tif ewmaRTT > 0 {
