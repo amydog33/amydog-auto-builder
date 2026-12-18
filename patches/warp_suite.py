@@ -245,6 +245,8 @@ def patch_warp_suite(
                         "\thsGen              uint64\n"
                         "\thsAckedGen         uint64\n"
                         "\thsStartAt          time.Time\n"
+                        "\thsAttemptAt        time.Time\n"
+                        "\thsWaveRetried      bool\n"
                         "\thsFromDataHeal     bool\n"
                         "\thsAfterRebind      bool\n"
                         "\tportFresh          bool\n"
@@ -320,6 +322,8 @@ def patch_warp_suite(
 \tb.hsGen = 0
 \tb.hsAckedGen = 0
 \tb.hsStartAt = time.Time{}
+\tb.hsAttemptAt = time.Time{}
+\tb.hsWaveRetried = false
 \tb.hsFromDataHeal = false
 \tb.hsAfterRebind = false
 \tb.portFresh = true
@@ -457,7 +461,9 @@ def patch_warp_suite(
 \t\t\t\tvar hsElapsed time.Duration
 \t\t\t\tif isType2 {
 \t\t\t\t\tif b.hsAckedGen < b.hsGen {
-\t\t\t\t\t\tif !b.hsStartAt.IsZero() {
+\t\t\t\t\t\tif !b.hsAttemptAt.IsZero() {
+\t\t\t\t\t\t\thsElapsed = nowRx.Sub(b.hsAttemptAt).Round(time.Millisecond)
+\t\t\t\t\t\t} else if !b.hsStartAt.IsZero() {
 \t\t\t\t\t\t\thsElapsed = nowRx.Sub(b.hsStartAt).Round(time.Millisecond)
 \t\t\t\t\t\t}
 \t\t\t\t\t\tif b.hsAfterRebind {
@@ -476,6 +482,8 @@ def patch_warp_suite(
 \t\t\t\t\t}
 \t\t\t\t\tb.hsStreak = 0
 \t\t\t\t\tb.hsStartAt = time.Time{}
+\t\t\t\t\tb.hsAttemptAt = time.Time{}
+\t\t\t\t\tb.hsWaveRetried = false
 \t\t\t\t\tb.backoffStage = 0
 \t\t\t\t\tb.backoffUntil = time.Time{}
 \t\t\t\t\tb.rebindAfterBackoff = false
@@ -563,6 +571,7 @@ def patch_warp_suite(
 \t\t\tif !isWaveInFlight {
 \t\t\t\tb.hsStreak++
 \t\t\t\tb.hsStartAt = now
+\t\t\t\tb.hsWaveRetried = false
 \t\t\t}
 \t\t\ttrickleDue := !b.trickleHealAt.IsZero() && now.Sub(b.trickleHealAt) < 6*time.Second
 \t\t\tb.trickleHealAt = time.Time{}
@@ -592,6 +601,9 @@ def patch_warp_suite(
 \t\t\t\tb.backoffUntil = now.Add(d)
 \t\t\t\tb.rebindAfterBackoff = true
 \t\t\t\tb.hsStreak = 0
+\t\t\t\tb.hsStartAt = time.Time{}
+\t\t\t\tb.hsAttemptAt = time.Time{}
+\t\t\t\tb.hsWaveRetried = false
 \t\t\t\tb.txUnacked = 0
 \t\t\t\tb.firstUnackedAt = time.Time{}
 \t\t\t\tb.lastTxDataAt = time.Time{}
@@ -1326,6 +1338,7 @@ func (b *bind) swapLocalUDP(ctx context.Context, logMsg string, notifyRoam bool)
 \t\tb.portFresh = true
 \t\tb.payloadRxSinceReb = 0
 \t\tb.healFalseStreak = 0
+\t\tb.hsWaveRetried = false
 \t\tnowRot := time.Now()
 \t\tb.lastRebind = nowRot
 \t\tb.portRotateAt = nowRot.Add(time.Duration(720+mrand.IntN(241)) * time.Second)
@@ -1575,6 +1588,8 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t\t\tb.lastTxDataAt = time.Time{}
 \t\t\tb.hsStreak = 0
 \t\t\tb.hsStartAt = time.Time{}
+\t\t\tb.hsAttemptAt = time.Time{}
+\t\t\tb.hsWaveRetried = false
 \t\t\tb.backoffStage = 0
 \t\t\tb.backoffUntil = time.Time{}
 \t\t\tb.rebindAfterBackoff = false
@@ -1609,7 +1624,7 @@ func (b *bind) canWave2FreshHandshake(gen uint64) (*wgdevice.Device, bool) {
 \tif b.PacketConn == nil || b.hsGen != gen || b.hsAckedGen >= gen || b.hasFinalMask {
 \t\treturn nil, false
 \t}
-\tif !wgEnableRebind || b.healDevice == nil || b.hsStreak != 1 {
+\tif !wgEnableRebind || b.healDevice == nil || b.hsStreak != 1 || b.hsWaveRetried {
 \t\treturn nil, false
 \t}
 \tif !b.backoffUntil.IsZero() && time.Now().Before(b.backoffUntil) {
@@ -1618,6 +1633,7 @@ func (b *bind) canWave2FreshHandshake(gen uint64) (*wgdevice.Device, bool) {
 \tif !b.lastRebind.IsZero() && time.Since(b.lastRebind) < 4*time.Second {
 \t\treturn nil, false
 \t}
+\tb.hsWaveRetried = true
 \treturn b.healDevice, true
 }
 
@@ -1758,7 +1774,11 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\tb.mu.Lock()
 \t\tb.hsGen++
 \t\tmyGen := b.hsGen
-\t\tb.hsStartAt = now
+\t\t// [V5.9.44] 严禁在此覆盖 b.hsStartAt（波次起算时钟仅由 Send 在 !isWaveInFlight 时重置），防止 Wave 2 每 1.28s 刷新计时导致 hsStreak 永远卡在 1
+\t\tb.hsAttemptAt = now
+\t\tif b.hsStartAt.IsZero() {
+\t\t\tb.hsStartAt = now
+\t\t}
 \t\tfromDataHeal := !b.lastHealAt.IsZero() && now.Sub(b.lastHealAt) < 2*time.Second && b.hsStreak <= 1
 \t\tb.hsFromDataHeal = fromDataHeal
 \t\tlinkHealthy := !b.lastRxAt.IsZero() && now.Sub(b.lastRxAt) < 150*time.Second && !b.hsAfterRebind && !fromDataHeal && b.hsStreak <= 1
