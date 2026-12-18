@@ -163,8 +163,8 @@ func BuildWGHandshakeCPSPacket() []byte {
 	return defaultCPSTemplate.BuildPacket()
 }
 
-// BuildQUICHandshakeCoverPacket 生成 RFC9000 QUIC v1 0-RTT/Handshake 长包头诱饵 (非 16 字节对齐)，
-// 配合 Initial 首包形成 I1 -> I2 -> WG Type1 多包时序伪装，兼容标准 WireGuard 服务端。
+// BuildQUICHandshakeCoverPacket 生成 RFC9000 结构合法的 QUIC v1 0-RTT 长包头诱饵 (非 16 字节对齐，含合法 varint Length)，
+// 配合 Initial 首包形成 I1 -> I2 -> WG Type1 多包时序伪装，避免未收服务端回包即发 0xE1 Handshake 或错乱长度被有状态 DPI 丢弃。
 func BuildQUICHandshakeCoverPacket() []byte {
 	size := 78 + mrand.IntN(148)
 	if size%16 == 0 {
@@ -177,16 +177,16 @@ func BuildQUICHandshakeCoverPacket() []byte {
 	scidLen := 8
 	pkt := make([]byte, size)
 	_, _ = crand.Read(pkt)
-	if mrand.IntN(2) == 0 {
-		pkt[0] = 0xD1 // Long Header, 0-RTT
-	} else {
-		pkt[0] = 0xE1 // Long Header, Handshake
-	}
+	pkt[0] = 0xD1                                           // Long Header, Fixed=1, 0-RTT=01, 2-byte PN
 	pkt[1], pkt[2], pkt[3], pkt[4] = 0x00, 0x00, 0x00, 0x01 // QUIC v1
 	pkt[5] = byte(dcidLen)
 	pos := 6 + dcidLen
-	if pos < size {
-		pkt[pos] = byte(scidLen)
+	pkt[pos] = byte(scidLen)
+	lenOffset := pos + 1 + scidLen
+	if lenOffset+2 < size {
+		rem := size - (lenOffset + 2)
+		pkt[lenOffset] = 0x40 | byte((rem>>8)&0x3F)
+		pkt[lenOffset+1] = byte(rem & 0xFF)
 	}
 	return pkt
 }

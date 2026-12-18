@@ -52,7 +52,7 @@ def patch_warp_suite(
                     tc_code = f.read()
                 orig_tc = tc_code
 
-                tc_code, n1 = re.subn(r"\bInitialCwnd\s*=\s*\d+\b", "InitialCwnd = 48", tc_code)
+                tc_code, n1 = re.subn(r"\bInitialCwnd\s*=\s*\d+\b", "InitialCwnd = 32", tc_code)
                 patched_cwnd += n1
 
                 # 借鉴 sing-box / gVisor LFN: 扩充默认收发窗口与上限，消除长肥网络千兆吞吐瓶颈
@@ -62,14 +62,14 @@ def patch_warp_suite(
                 patched_cc += n_rbuf + n_sbuf + n_mbuf
 
                 if fname == "cubic.go":
-                    tc_code, n2 = re.subn(r"(\b[bB]eta\s*[:=]\s*)0\.\d+\b", r"\g<1>0.90", tc_code)
-                    tc_code, n3 = re.subn(r"(\bC\s*[:=]\s*)0\.4\b", r"\g<1>0.65", tc_code)
+                    tc_code, n2 = re.subn(r"(\b[bB]eta\s*[:=]\s*)0\.\d+\b", r"\g<1>0.80", tc_code)
+                    tc_code, n3 = re.subn(r"(\bC\s*[:=]\s*)0\.4\b", r"\g<1>0.50", tc_code)
                     patched_cc += n2 + n3
 
                 if tc_code != orig_tc:
                     with open(fpath, "w", encoding="utf-8", newline="\n") as f:
                         f.write(tc_code)
-            print(f"  ✔ [WARP/gVisor] InitialCwnd=48 ({patched_cwnd} 处)，Cubic Beta=0.90+C=0.65 ({patched_cc} 处)")
+            print(f"  ✔ [WARP/gVisor] InitialCwnd=32 ({patched_cwnd} 处)，Cubic Beta=0.80+C=0.50 ({patched_cc} 处)")
         else:
             print("  ⚠ [WARP/gVisor] 未找到 gVisor 源码目录，跳过 TCP 调优")
 
@@ -1649,21 +1649,21 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \t\t}
 \t}
 
-\t// [V5.9.34] 激进 RTT 自适应竞速：死口 50ms 瞬起影子口，常规 320ms/500ms 起跑、Wave2 >=950ms 兼顾不误撞与极速抢通
+\t// [V5.9.45] 适配 ~210ms 高延迟节点：冷启动 380ms / 数据自愈 280~480ms 再起影子口，避免正常主口 Type 2 即将回达时误触发切口丢包
 \t_, ewmaRTT, samples := b.ewmaHealth.Snapshot()
 \tif samples == 0 || ewmaRTT <= 0 {
 \t\tewmaRTT = 0
 \t}
-\tshadowWait := 320 * time.Millisecond
+\tshadowWait := 380 * time.Millisecond
 \tif fromDataHeal {
-\t\tshadowWait = 220 * time.Millisecond
+\t\tshadowWait = 280 * time.Millisecond
 \t\tif ewmaRTT > 0 {
-\t\t\tif dyn := ewmaRTT + 70*time.Millisecond; dyn > shadowWait {
+\t\t\tif dyn := ewmaRTT + 80*time.Millisecond; dyn > shadowWait {
 \t\t\t\tshadowWait = dyn
 \t\t\t}
 \t\t}
-\t\tif shadowWait > 420*time.Millisecond {
-\t\t\tshadowWait = 420 * time.Millisecond
+\t\tif shadowWait > 480*time.Millisecond {
+\t\t\tshadowWait = 480 * time.Millisecond
 \t\t}
 \t} else if primaryFirst {
 \t\tshadowWait = 600 * time.Millisecond
@@ -1677,12 +1677,12 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \t\t}
 \t} else {
 \t\tif ewmaRTT > 0 {
-\t\t\tif dyn := ewmaRTT + 40*time.Millisecond; dyn > shadowWait {
+\t\t\tif dyn := ewmaRTT + 60*time.Millisecond; dyn > shadowWait {
 \t\t\t\tshadowWait = dyn
 \t\t\t}
 \t\t}
-\t\tif shadowWait > 520*time.Millisecond {
-\t\t\tshadowWait = 520 * time.Millisecond
+\t\tif shadowWait > 560*time.Millisecond {
+\t\t\tshadowWait = 560 * time.Millisecond
 \t\t}
 \t}
 \tif !sleepOrStop(shadowWait) {
@@ -2185,9 +2185,9 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\tif len(usable) == 0 {\n"
                         "\t\tusable = tnet.dnsServers\n"
                         "\t}\n"
-                        "\t// [WG-NETSTACK-V5.9.14] 350ms 对冲补查：覆盖前 2 台后仅对 usable[2:] 补查，避免重复查询\n"
+                        "\t// [WG-NETSTACK-V5.9.14] [V5.9.45] 280ms 对冲补查：单 DNS 服务器也支持 280ms 丢包补查自愈，覆盖前 2 台后仅对 usable[2:] 补查\n"
                         "\tfallbackServers := usable\n"
-                        "\tif len(usable) >= 2 {\n"
+                        "\tif len(usable) >= 1 {\n"
                         "\t\ttype hedgeRes struct {\n"
                         "\t\t\tp   dnsmessage.Parser\n"
                         "\t\t\th   dnsmessage.Header\n"
@@ -2203,10 +2203,14 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\t\t\thCh <- hedgeRes{p: p, h: h, srv: srv.String(), err: e}\n"
                         "\t\t\t}()\n"
                         "\t\t}\n"
+                        "\t\thedgeSrv := usable[0]\n"
+                        "\t\tif len(usable) >= 2 {\n"
+                        "\t\t\thedgeSrv = usable[1]\n"
+                        "\t\t}\n"
                         "\t\tlaunch(usable[0])\n"
                         "\t\tpending := 1\n"
                         "\t\thedged := false\n"
-                        "\t\thTimer := time.NewTimer(350 * time.Millisecond)\n"
+                        "\t\thTimer := time.NewTimer(280 * time.Millisecond)\n"
                         "\t\tfor pending > 0 {\n"
                         "\t\t\tvar hr hedgeRes\n"
                         "\t\t\tif !hedged {\n"
@@ -2215,7 +2219,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\t\t\t\tpending--\n"
                         "\t\t\t\tcase <-hTimer.C:\n"
                         "\t\t\t\t\thedged = true\n"
-                        "\t\t\t\t\tlaunch(usable[1])\n"
+                        "\t\t\t\t\tlaunch(hedgeSrv)\n"
                         "\t\t\t\t\tpending++\n"
                         "\t\t\t\t\tcontinue\n"
                         "\t\t\t\t}\n"
@@ -2249,7 +2253,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\t\tif !hedged && ctx.Err() == nil {\n"
                         "\t\t\t\thedged = true\n"
                         "\t\t\t\thTimer.Stop()\n"
-                        "\t\t\t\tlaunch(usable[1])\n"
+                        "\t\t\t\tlaunch(hedgeSrv)\n"
                         "\t\t\t\tpending++\n"
                         "\t\t\t}\n"
                         "\t\t}\n"
@@ -2258,7 +2262,11 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\tif lastErr == nil {\n"
                         "\t\t\tlastErr = hedgeErr\n"
                         "\t\t}\n"
-                        "\t\tfallbackServers = usable[2:]\n"
+                        "\t\tif len(usable) >= 2 {\n"
+                        "\t\t\tfallbackServers = usable[2:]\n"
+                        "\t\t} else {\n"
+                        "\t\t\tfallbackServers = nil\n"
+                        "\t\t}\n"
                         "\t}\n"
                         "\tfor i := 0; i < 1 && ctx.Err() == nil && len(fallbackServers) > 0; i++ {\n"
                         "\t\tfor _, server := range fallbackServers {\n"
@@ -2493,7 +2501,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\t}\n"
                         "\t\tstartDial(0)\n"
                         "\t\tnextIdx = 1\n"
-                        "\t\tstagger := time.NewTimer(110 * time.Millisecond)\n"
+                        "\t\tstagger := time.NewTimer(220 * time.Millisecond)\n"
                         "\t\tstaggerActive := true\n"
                         "\t\tstopStagger := func() {\n"
                         "\t\t\tif staggerActive {\n"
@@ -2508,7 +2516,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\t}\n"
                         "\t\tresetStagger := func() {\n"
                         "\t\t\tstopStagger()\n"
-                        "\t\t\tstagger.Reset(110 * time.Millisecond)\n"
+                        "\t\t\tstagger.Reset(220 * time.Millisecond)\n"
                         "\t\t\tstaggerActive = true\n"
                         "\t\t}\n"
                         "\t\tdefer stopStagger()\n"
