@@ -101,4 +101,15 @@ func TestDefaultWARPCPSDecoy(t *testing.T) {
 	}
 }
 
+func TestQUICCoverDecoyPackets(t *testing.T) {
+	hs := BuildQUICHandshakeCoverPacket()
+	if len(hs) < 78 || len(hs)%16 == 0 || (hs[0]&0x80) == 0 {
+		t.Fatalf("unexpected QUIC handshake cover packet: len=%d hdr=%x", len(hs), hs[0])
+	}
+	ack := BuildQUICCompactAckPacket()
+	if len(ack) < 43 || len(ack)%16 == 0 || (ack[0]&0xC0) != 0x40 {
+		t.Fatalf("unexpected QUIC compact ack cover packet: len=%d hdr=%x", len(ack), ack[0])
+	}
+}
+
 

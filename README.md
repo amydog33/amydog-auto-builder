@@ -1,8 +1,8 @@
 # 仓库模块导诊图（供 AI 快速定位，改代码前必读）
 - patch.py：总入口、版本号 PATCH_VERSION、功能总开关
-- patches/warp_suite.py：WARP/WireGuard 主逻辑（bind.go 64包批处理+热路径地址零分配缓存/激进RTT自适应握手竞速+50ms死口瞬救/握手波次飞行保护防冷启动早产换口退避死循环/真实黑洞断流自愈消除YouTube误杀/禁用Type4重复包防重放丢弃与发包锁争抢、send.go UDP>160B 零冗余填充、netstack.go RFC8305 45ms极速DNS+BatchSize=64批读+2048高吞吐队列+DNS(53)高优+QUIC FIFO零乱序、DNS对冲与SWR缓存、KeepAlive、gVisor LFN 16MB窗口、PR #7372）
+- patches/warp_suite.py：WARP/WireGuard 主逻辑（bind.go 64包批处理+热路径地址零分配缓存/激进RTT自适应握手竞速+50ms死口瞬救/握手波次飞行保护防冷启动早产换口退避死循环/真实黑洞断流自愈消除YouTube误杀/禁用Type4重复包防重放丢弃与发包锁争抢/AmneziaWG式I1-I2-Type1-I3 QUIC多包握手伪装+活跃流5~12s紧凑非mod16混入与KeepAlive配对伴随、send.go UDP>160B 零冗余填充、netstack.go RFC8305 45ms极速DNS+BatchSize=64批读+2048高吞吐队列+DNS(53)高优+QUIC FIFO零乱序、DNS对冲与SWR缓存、KeepAlive、gVisor LFN 16MB窗口、PR #7372）
 - patches/files/wg_device/fast_rekey.go：WireGuard 快速重握、下行认证丢包率统计
-- patches/files/proxy_wireguard/：WireGuard 独立组件（cps_decoy.go 诱饵、ewma_health.go 健康度、route_watch_*.go Windows切网监听、zz_warp_v5914_test.go 单测）
+- patches/files/proxy_wireguard/：WireGuard 独立组件（cps_decoy.go CPS/QUIC长短包诱饵与紧凑ACK混流伪装、ewma_health.go 健康度、route_watch_*.go Windows切网监听、zz_warp_v5914_test.go 单测）
 - patches/tcp_lightweight.py + patches/files/proxy_tun/zz_warp_speed_test.go：内置轻量 TCP 栈高BDP激进调优(4MB/8MB窗+48MSS起步+类CUBIC 0.75x柔和退避/4倍追窗/RTO保底4MSS+500ms初始SYN RTO+SACK精准判损杜绝WAN单包乱序误降窗)、漫游唤醒卡死连接
 - patches/dns_and_sockopt.py：外层 UDP DNS 补发、DNS 多规则按名称/出站/IPOption 同服务器去重、Singleflight DoChan 隔离与正向乐观缓存刷新、DNS 防投毒防泄漏、多 IP 默认 Happy Eyeballs 竞速、WireGuard TCP 域名透传、全平台 4MB UDP 缓冲
 - patches/vpngate.py + patches/files/proxy_socks/vpngate_sstp.go：VPNGate 的 MS-SSTP、SoftEther SSL / SSL-UDP 加速

@@ -162,3 +162,44 @@ func BuildWGHandshakeCPSPacket() []byte {
 	}
 	return defaultCPSTemplate.BuildPacket()
 }
+
+// BuildQUICHandshakeCoverPacket 生成 RFC9000 QUIC v1 0-RTT/Handshake 长包头诱饵 (非 16 字节对齐)，
+// 配合 Initial 首包形成 I1 -> I2 -> WG Type1 多包时序伪装，兼容标准 WireGuard 服务端。
+func BuildQUICHandshakeCoverPacket() []byte {
+	size := 78 + mrand.IntN(148)
+	if size%16 == 0 {
+		size += 1 + mrand.IntN(15)
+	}
+	dcidLen := 8
+	if mrand.IntN(2) == 1 {
+		dcidLen = 12
+	}
+	scidLen := 8
+	pkt := make([]byte, size)
+	_, _ = crand.Read(pkt)
+	if mrand.IntN(2) == 0 {
+		pkt[0] = 0xD1 // Long Header, 0-RTT
+	} else {
+		pkt[0] = 0xE1 // Long Header, Handshake
+	}
+	pkt[1], pkt[2], pkt[3], pkt[4] = 0x00, 0x00, 0x00, 0x01 // QUIC v1
+	pkt[5] = byte(dcidLen)
+	pos := 6 + dcidLen
+	if pos < size {
+		pkt[pos] = byte(scidLen)
+	}
+	return pkt
+}
+
+// BuildQUICCompactAckPacket 生成紧凑非 16 对齐的 QUIC 1-RTT Short 头诱饵包 (43~117B)，
+// 用于混入活跃 Type 4 流与 32B KeepAlive 旁路，打破纯 len%16==0 统计指纹且带宽开销极低。
+func BuildQUICCompactAckPacket() []byte {
+	size := 43 + mrand.IntN(75)
+	if size%16 == 0 {
+		size += 1 + mrand.IntN(15)
+	}
+	pkt := make([]byte, size)
+	_, _ = crand.Read(pkt)
+	pkt[0] = 0x40 | byte(mrand.IntN(64))
+	return pkt
+}

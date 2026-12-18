@@ -1472,6 +1472,17 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t}
 \ttuneWGUDPBuf(sc)
 
+\tsleepShadow := func(d time.Duration) bool {
+\t\tt := time.NewTimer(d)
+\t\tdefer t.Stop()
+\t\tselect {
+\t\tcase <-closeCh:
+\t\t\treturn false
+\t\tcase <-t.C:
+\t\t\treturn true
+\t\t}
+\t}
+
 \tadopted := false
 \tdefer func() {
 \t\tif !adopted {
@@ -1484,12 +1495,15 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t\t\treturn
 \t\t}
 \t\t_, _ = sc.WriteTo(buildQUICInitialPacket(), addr)
-\t\tt := time.NewTimer(time.Duration(4+mrand.IntN(4)) * time.Millisecond)
-\t\tselect {
-\t\tcase <-closeCh:
-\t\t\tt.Stop()
+\t\tif !sleepShadow(time.Duration(2+mrand.IntN(3)) * time.Millisecond) {
 \t\t\treturn
-\t\tcase <-t.C:
+\t\t}
+\t\tif _, ok := b.isHSActive(gen); !ok {
+\t\t\treturn
+\t\t}
+\t\t_, _ = sc.WriteTo(BuildQUICHandshakeCoverPacket(), addr)
+\t\tif !sleepShadow(time.Duration(2+mrand.IntN(3)) * time.Millisecond) {
+\t\t\treturn
 \t\t}
 \t}
 
@@ -1749,7 +1763,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\tb.hsFromDataHeal = fromDataHeal
 \t\tlinkHealthy := !b.lastRxAt.IsZero() && now.Sub(b.lastRxAt) < 150*time.Second && !b.hsAfterRebind && !fromDataHeal && b.hsStreak <= 1
 \t\thasFinalMask = hasFinalMask || b.hasFinalMask
-\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && (b.portFresh || b.hsStreak >= 2 || b.lastRxAt.IsZero() || (!b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) >= 15*time.Second))
+\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && (b.portFresh || b.hsStreak >= 2 || fromDataHeal || b.lastRxAt.IsZero() || (!b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) >= 15*time.Second))
 \t\tb.portFresh = false
 \t\t// 握手启动瞬间清零数据面无回包计时，防止竞速期间误撞
 \t\tb.txUnacked = 0
@@ -1764,17 +1778,29 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t\tc = b.PacketConn
 \t\t}
 \t\tb.mu.Unlock()
-\t\tif needPreDecoy && addr != nil {
-\t\t\t// [WG-WARP-ANTIBLOCK-V5.9.26] 仅全新/死口发送合法 1200B+ RFC9001 QUIC Initial 前置诱饵+极短间隔，去掉畸形短包与长阻塞
-\t\t\t_, _ = c.WriteTo(buildQUICInitialPacket(), addr)
-\t\t\ttime.Sleep(time.Duration(3+mrand.IntN(4)) * time.Millisecond)
+\t\tif wgEnableJunk && !hasFinalMask && addr != nil {
+\t\t\tif needPreDecoy {
+\t\t\t\t// [WG-WARP-ANTIBLOCK-V5.9.43] 借鉴 AmneziaWG I1/I2 多包诱饵列：RFC9001 QUIC Initial(1200B+) + QUIC Handshake/0-RTT(非mod16) 打散 148B Type 1 指纹
+\t\t\t\t_, _ = c.WriteTo(buildQUICInitialPacket(), addr)
+\t\t\t\ttime.Sleep(time.Duration(2+mrand.IntN(3)) * time.Millisecond)
+\t\t\t\t_, _ = c.WriteTo(BuildQUICHandshakeCoverPacket(), addr)
+\t\t\t\ttime.Sleep(time.Duration(2+mrand.IntN(3)) * time.Millisecond)
+\t\t\t} else {
+\t\t\t\t// 活跃期正常 120s Rekey 也前置 1 个轻量非 mod16 CPS/QUIC 掩护包，绝不裸发孤立 148B Type 1
+\t\t\t\tif cps := BuildWGHandshakeCPSPacket(); len(cps) > 0 {
+\t\t\t\t\t_, _ = c.WriteTo(cps, addr)
+\t\t\t\t} else {
+\t\t\t\t\t_, _ = c.WriteTo(BuildQUICCompactAckPacket(), addr)
+\t\t\t\t}
+\t\t\t\ttime.Sleep(time.Duration(1+mrand.IntN(2)) * time.Millisecond)
+\t\t\t}
 \t\t}
 \t\tn, err := c.WriteTo(p, addr)
 \t\tif err == nil && closeCh != nil {
 \t\t\tgo b.adaptiveWGHandshake(myGen, pktCopy, addr, now, linkHealthy, fromDataHeal, hasFinalMask, closeCh)
 \t\t}
 \t\tif err == nil && (wgEnableObfs || wgEnableJunk) && !hasFinalMask && addr != nil {
-\t\t\tb.scheduleWGDelayedPacket(time.Duration(1+mrand.IntN(6))*time.Millisecond, addr, closeCh, buildQUICShortPacket)
+\t\t\tb.scheduleWGDelayedPacket(time.Duration(1+mrand.IntN(5))*time.Millisecond, addr, closeCh, buildQUICShortPacket)
 \t\t}
 \t\treturn n, err
 \t}
@@ -1799,6 +1825,9 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t\t\tcopy(pktCopy, p)
 \t\t\t\tjitter := time.Duration(mrand.IntN(121)) * time.Millisecond
 \t\t\t\tb.scheduleWGDelayedPacket(jitter, addr, closeCh, func() []byte { return pktCopy })
+\t\t\t\tif addr != nil && mrand.IntN(2) == 0 {
+\t\t\t\t\tb.scheduleWGDelayedPacket(jitter+time.Duration(3+mrand.IntN(15))*time.Millisecond, addr, closeCh, BuildQUICCompactAckPacket)
+\t\t\t\t}
 \t\t\t\treturn len(p), nil
 \t\t\t}
 \t\t}
@@ -1807,7 +1836,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t}
 \t\tn, err := c.WriteTo(p, addr)
 \t\tif err == nil && wgEnableObfs && !hasFinalMask && len(p) == 32 && recentRebind && addr != nil {
-\t\t\tb.scheduleWGDelayedPacket(time.Duration(2+mrand.IntN(8))*time.Millisecond, addr, closeCh, buildQUICShortPacket)
+\t\t\tb.scheduleWGDelayedPacket(time.Duration(2+mrand.IntN(8))*time.Millisecond, addr, closeCh, BuildQUICCompactAckPacket)
 \t\t}
 \t\treturn n, err
 \t}
@@ -1826,7 +1855,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
 \t}
 \tif b.nextNoiseDelay == 0 {
 \t\tb.lastNoiseAt = now
-\t\tb.nextNoiseDelay = time.Duration(25+mrand.IntN(31)) * time.Second
+\t\tb.nextNoiseDelay = time.Duration(3+mrand.IntN(6)) * time.Second
 \t\tb.nextNoiseAtNano.Store(now.Add(b.nextNoiseDelay).UnixNano())
 \t\tb.mu.Unlock()
 \t\treturn
@@ -1837,14 +1866,14 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
 \t\treturn
 \t}
 \tb.lastNoiseAt = now
-\tb.nextNoiseDelay = time.Duration(25+mrand.IntN(31)) * time.Second
+\tb.nextNoiseDelay = time.Duration(5+mrand.IntN(8)) * time.Second
 \tb.nextNoiseAtNano.Store(now.Add(b.nextNoiseDelay).UnixNano())
 \tc := b.PacketConn
 \tcloseCh := b.closeCh
 \tb.mu.Unlock()
 
 \tif c != nil {
-\t\tb.scheduleWGDelayedPacket(0, addr, closeCh, buildQUICShortPacket)
+\t\tb.scheduleWGDelayedPacket(0, addr, closeCh, BuildQUICCompactAckPacket)
 \t}
 }
 '''
