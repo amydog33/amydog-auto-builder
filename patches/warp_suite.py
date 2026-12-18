@@ -409,7 +409,20 @@ def patch_warp_suite(
 \t\t\t\tif cur == nil {
 \t\t\t\t\treturn 0, net.ErrClosed
 \t\t\t\t}
-\t\t\t\tn, addr, err := cur.ReadFrom(bufs[0])
+\t\t\t\tvar apBuf [64]netip.AddrPort
+\t\t\t\taps := apBuf[:]
+\t\t\t\tif len(bufs) > len(apBuf) {
+\t\t\t\t\taps = make([]netip.AddrPort, len(bufs))
+\t\t\t\t}
+\t\t\t\tvar n0 int
+\t\t\t\tvar addr0 net.Addr
+\t\t\t\tvar err error
+\t\t\t\tuc, isUDP := cur.(*net.UDPConn)
+\t\t\t\tif isUDP {
+\t\t\t\t\tn0, aps[0], err = uc.ReadFromUDPAddrPort(bufs[0])
+\t\t\t\t} else {
+\t\t\t\t\tn0, addr0, err = cur.ReadFrom(bufs[0])
+\t\t\t\t}
 \t\t\t\tif err != nil {
 \t\t\t\t\tb.mu.Lock()
 \t\t\t\t\tswapped := b.PacketConn != nil && b.PacketConn != cur
@@ -433,89 +446,135 @@ def patch_warp_suite(
 \t\t\t\t\terrors.LogErrorInner(context.Background(), err, "bind recv err")
 \t\t\t\t\tcontinue
 \t\t\t\t}
-\t\t\t\tnowRx := time.Now()
-\t\t\t\tb.mu.Lock()
-\t\t\t\tif b.PacketConn != cur {
-\t\t\t\t\t// 原子防裂脑：影子端口已接管，丢弃旧端口迟到回包
-\t\t\t\t\tb.mu.Unlock()
+
+\t\t\t\tbatchN = 1
+\t\t\t\tsizes[0] = n0
+\t\t\t\tif isUDP {
+\t\t\t\t\teps[0] = b.getCachedRxEndpointAP(aps[0])
+\t\t\t\t\tif len(bufs) > 1 {
+\t\t\t\t\t\tdrained := wgDrainUDPBatch(uc, bufs, sizes, aps, 1)
+\t\t\t\t\t\tvalidN := 1
+\t\t\t\t\t\tfor i := 1; i < drained; i++ {
+\t\t\t\t\t\t\tep := b.getCachedRxEndpointAP(aps[i])
+\t\t\t\t\t\t\tif ep == nil {
+\t\t\t\t\t\t\t\tcontinue
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\tif validN != i {
+\t\t\t\t\t\t\t\tcopy(bufs[validN], bufs[i][:sizes[i]])
+\t\t\t\t\t\t\t\tsizes[validN] = sizes[i]
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\tif sizes[validN] > 3 {
+\t\t\t\t\t\t\t\tbufs[validN][1] = 0
+\t\t\t\t\t\t\t\tbufs[validN][2] = 0
+\t\t\t\t\t\t\t\tbufs[validN][3] = 0
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\teps[validN] = ep
+\t\t\t\t\t\t\tvalidN++
+\t\t\t\t\t\t}
+\t\t\t\t\t\tbatchN = validN
+\t\t\t\t\t}
+\t\t\t\t} else {
+\t\t\t\t\teps[0] = b.getCachedRxEndpoint(addr0)
+\t\t\t\t}
+
+\t\t\t\tref := b.connRef.Load()
+\t\t\t\tif ref != nil && ref.pc != cur {
+\t\t\t\t\t// 原子防裂脑：影子端口已接管，直接无锁丢弃旧端口迟到批次
 \t\t\t\t\tcontinue
 \t\t\t\t}
-\t\t\t\tb.lastRxAt = nowRx
-\t\t\t\tisType2 := n == 92 && bufs[0][0] == 2
-\t\t\t\tisPayloadData := n > 32 && bufs[0][0] == 4
-\t\t\t\tif isType2 || isPayloadData {
-\t\t\t\t\t// [V5.6] 仅有效载荷 Type4 (>32B) 或 Type2 清零 txUnacked；32B 空 KeepAlive 不掩盖业务黑洞
-\t\t\t\t\tb.txUnacked = 0
-\t\t\t\t\tb.firstUnackedAt = time.Time{}
-\t\t\t\t}
-\t\t\t\tif isPayloadData {
-\t\t\t\t\tb.lastPayloadRxAt = nowRx
-\t\t\t\t\tb.trickleRx++
-\t\t\t\t\tb.payloadRxSinceReb++
-\t\t\t\t\tif b.payloadRxSinceReb >= 3 {
-\t\t\t\t\t\tb.backoffStage = 0
+\t\t\t\tif ref == nil || !ref.chained {
+\t\t\t\t\thasType2 := false
+\t\t\t\t\thasPayloadData := false
+\t\t\t\t\tpayloadCount := 0
+\t\t\t\t\tfor i := 0; i < batchN; i++ {
+\t\t\t\t\t\tsz := sizes[i]
+\t\t\t\t\t\tif sz == 92 && bufs[i][0] == 2 {
+\t\t\t\t\t\t\thasType2 = true
+\t\t\t\t\t\t} else if sz > 32 && bufs[i][0] == 4 {
+\t\t\t\t\t\t\thasPayloadData = true
+\t\t\t\t\t\t\tpayloadCount++
+\t\t\t\t\t\t}
 \t\t\t\t\t}
-\t\t\t\t}
-\t\t\t\tlogPrimaryWin := false
-\t\t\t\tnotifyRoamWin := false
-\t\t\t\tvar hsElapsed time.Duration
-\t\t\t\tif isType2 {
-\t\t\t\t\tif b.hsAckedGen < b.hsGen {
-\t\t\t\t\t\tif !b.hsAttemptAt.IsZero() {
-\t\t\t\t\t\t\thsElapsed = nowRx.Sub(b.hsAttemptAt).Round(time.Millisecond)
-\t\t\t\t\t\t} else if !b.hsStartAt.IsZero() {
-\t\t\t\t\t\t\thsElapsed = nowRx.Sub(b.hsStartAt).Round(time.Millisecond)
+\t\t\t\t\tnowRx := time.Now()
+\t\t\t\t\tb.mu.Lock()
+\t\t\t\t\tif b.PacketConn != cur {
+\t\t\t\t\t\tb.mu.Unlock()
+\t\t\t\t\t\tcontinue
+\t\t\t\t\t}
+\t\t\t\t\tb.lastRxAt = nowRx
+\t\t\t\t\tif hasType2 || hasPayloadData {
+\t\t\t\t\t\t// [V5.6] 仅有效载荷 Type4 (>32B) 或 Type2 清零 txUnacked；32B 空 KeepAlive 不掩盖业务黑洞
+\t\t\t\t\t\tb.txUnacked = 0
+\t\t\t\t\t\tb.firstUnackedAt = time.Time{}
+\t\t\t\t\t}
+\t\t\t\t\tif payloadCount > 0 {
+\t\t\t\t\t\tb.lastPayloadRxAt = nowRx
+\t\t\t\t\t\tb.trickleRx += payloadCount
+\t\t\t\t\t\tb.payloadRxSinceReb += payloadCount
+\t\t\t\t\t\tif b.payloadRxSinceReb >= 3 {
+\t\t\t\t\t\t\tb.backoffStage = 0
 \t\t\t\t\t\t}
-\t\t\t\t\t\tif b.hsAfterRebind {
-\t\t\t\t\t\t\tnotifyRoamWin = true
-\t\t\t\t\t\t}
-\t\t\t\t\t\tif b.hsFromDataHeal {
-\t\t\t\t\t\t\t// 主端口正常回包说明并非端口死亡，退避下次 DATA-HEAL 防死循环
-\t\t\t\t\t\t\tb.healFalseStreak++
-\t\t\t\t\t\t\tlogPrimaryWin = true
-\t\t\t\t\t\t} else if b.hsAfterRebind || b.hsStreak >= 2 {
-\t\t\t\t\t\t\tif b.hsStreak >= 2 {
-\t\t\t\t\t\t\t\tb.healFalseStreak = 0
+\t\t\t\t\t}
+\t\t\t\t\tlogPrimaryWin := false
+\t\t\t\t\tnotifyRoamWin := false
+\t\t\t\t\tvar hsElapsed time.Duration
+\t\t\t\t\tif hasType2 {
+\t\t\t\t\t\tif b.hsAckedGen < b.hsGen {
+\t\t\t\t\t\t\tif !b.hsAttemptAt.IsZero() {
+\t\t\t\t\t\t\t\thsElapsed = nowRx.Sub(b.hsAttemptAt).Round(time.Millisecond)
+\t\t\t\t\t\t\t} else if !b.hsStartAt.IsZero() {
+\t\t\t\t\t\t\t\thsElapsed = nowRx.Sub(b.hsStartAt).Round(time.Millisecond)
 \t\t\t\t\t\t\t}
-\t\t\t\t\t\t\tlogPrimaryWin = true
+\t\t\t\t\t\t\tif b.hsAfterRebind {
+\t\t\t\t\t\t\t\tnotifyRoamWin = true
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\tif b.hsFromDataHeal {
+\t\t\t\t\t\t\t\t// 主端口正常回包说明并非端口死亡，退避下次 DATA-HEAL 防死循环
+\t\t\t\t\t\t\t\tb.healFalseStreak++
+\t\t\t\t\t\t\t\tlogPrimaryWin = true
+\t\t\t\t\t\t\t} else if b.hsAfterRebind || b.hsStreak >= 2 {
+\t\t\t\t\t\t\t\tif b.hsStreak >= 2 {
+\t\t\t\t\t\t\t\t\tb.healFalseStreak = 0
+\t\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\t\tlogPrimaryWin = true
+\t\t\t\t\t\t\t}
 \t\t\t\t\t\t}
+\t\t\t\t\t\tb.hsStreak = 0
+\t\t\t\t\t\tb.hsStartAt = time.Time{}
+\t\t\t\t\t\tb.hsAttemptAt = time.Time{}
+\t\t\t\t\t\tb.hsWaveRetried = false
+\t\t\t\t\t\tb.backoffStage = 0
+\t\t\t\t\t\tb.backoffUntil = time.Time{}
+\t\t\t\t\t\tb.rebindAfterBackoff = false
+\t\t\t\t\t\tb.hsAckedGen = b.hsGen
+\t\t\t\t\t\tb.hsFromDataHeal = false
+\t\t\t\t\t\tb.hsAfterRebind = false
+\t\t\t\t\t\tb.lastTxDataAt = time.Time{}
+\t\t\t\t\t\tb.trickleWinStart = time.Time{}
+\t\t\t\t\t\tb.trickleTx = 0
+\t\t\t\t\t\tb.trickleRx = 0
+\t\t\t\t\t\tb.trickleBadHits = 0
+\t\t\t\t\t\tb.trickleHealAt = time.Time{}
 \t\t\t\t\t}
-\t\t\t\t\tb.hsStreak = 0
-\t\t\t\t\tb.hsStartAt = time.Time{}
-\t\t\t\t\tb.hsAttemptAt = time.Time{}
-\t\t\t\t\tb.hsWaveRetried = false
-\t\t\t\t\tb.backoffStage = 0
-\t\t\t\t\tb.backoffUntil = time.Time{}
-\t\t\t\t\tb.rebindAfterBackoff = false
-\t\t\t\t\tb.hsAckedGen = b.hsGen
-\t\t\t\t\tb.hsFromDataHeal = false
-\t\t\t\t\tb.hsAfterRebind = false
-\t\t\t\t\tb.lastTxDataAt = time.Time{}
-\t\t\t\t\tb.trickleWinStart = time.Time{}
-\t\t\t\t\tb.trickleTx = 0
-\t\t\t\t\tb.trickleRx = 0
-\t\t\t\t\tb.trickleBadHits = 0
-\t\t\t\t\tb.trickleHealAt = time.Time{}
+\t\t\t\t\tb.mu.Unlock()
+\t\t\t\t\tif hsElapsed > 0 {
+\t\t\t\t\t\tb.ewmaHealth.RecordSuccess(hsElapsed)
+\t\t\t\t\t}
+\t\t\t\t\tif notifyRoamWin {
+\t\t\t\t\t\terrors.WGRoamGen.Add(1)
+\t\t\t\t\t}
+\t\t\t\t\tif logPrimaryWin {
+\t\t\t\t\t\terrors.LogWarning(context.Background(), "[WG-HS-OK] primary UDP port won Type2 in ", hsElapsed)
+\t\t\t\t\t}
 \t\t\t\t}
-\t\t\t\tb.mu.Unlock()
-\t\t\t\tif hsElapsed > 0 {
-\t\t\t\t\tb.ewmaHealth.RecordSuccess(hsElapsed)
-\t\t\t\t}
-\t\t\t\tif notifyRoamWin {
-\t\t\t\t\terrors.WGRoamGen.Add(1)
-\t\t\t\t}
-\t\t\t\tif logPrimaryWin {
-\t\t\t\t\terrors.LogWarning(context.Background(), "[WG-HS-OK] primary UDP port won Type2 in ", hsElapsed)
-\t\t\t\t}
+\t\t\t\tn = sizes[0]
 \t\t\t\tif n > 3 {''',
                     ),
                     (
                         '''\t\t\t\tsizes[0] = n
 \t\t\t\teps[0] = &conn.StdNetEndpoint{AddrPort: addr.(*net.UDPAddr).AddrPort()}
 \t\t\t\treturn 1, nil''',
-                        '''\t\t\t\tsizes[0] = n
-\t\t\t\teps[0] = b.getCachedRxEndpoint(addr)
-\t\t\t\treturn 1, nil''',
+                        '''\t\t\t\treturn batchN, nil''',
                     ),
                     (
                         '''func (b *bind) BatchSize() int {
@@ -917,15 +976,21 @@ func (b *bind) getCachedUDPAddr(ep conn.Endpoint) *net.UDPAddr {
 \treturn udp
 }
 
+func (b *bind) getCachedRxEndpointAP(ap netip.AddrPort) conn.Endpoint {
+\tif !ap.IsValid() {
+\t\treturn nil
+\t}
+\tif c := b.cachedRxEP.Load(); c != nil && c.ap == ap {
+\t\treturn c.ep
+\t}
+\tep := &conn.StdNetEndpoint{AddrPort: ap}
+\tb.cachedRxEP.Store(&wgCachedRxEP{ap: ap, ep: ep})
+\treturn ep
+}
+
 func (b *bind) getCachedRxEndpoint(addr net.Addr) conn.Endpoint {
 \tif uaddr, ok := addr.(*net.UDPAddr); ok && uaddr != nil {
-\t\tap := uaddr.AddrPort()
-\t\tif c := b.cachedRxEP.Load(); c != nil && c.ap == ap {
-\t\t\treturn c.ep
-\t\t}
-\t\tep := &conn.StdNetEndpoint{AddrPort: ap}
-\t\tb.cachedRxEP.Store(&wgCachedRxEP{ap: ap, ep: ep})
-\t\treturn ep
+\t\treturn b.getCachedRxEndpointAP(uaddr.AddrPort())
 \t}
 \treturn b.parseWGAddrEndpoint(addr)
 }

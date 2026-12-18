@@ -112,4 +112,50 @@ func TestQUICCoverDecoyPackets(t *testing.T) {
 	}
 }
 
+func TestWGDrainUDPBatch(t *testing.T) {
+	srv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer srv.Close()
+
+	cli, err := net.DialUDP("udp", nil, srv.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	defer cli.Close()
+
+	const total = 8
+	for i := 0; i < total; i++ {
+		if _, err := cli.Write([]byte{4, 0, 0, 0, byte(i)}); err != nil {
+			t.Fatalf("write pkt %d: %v", i, err)
+		}
+	}
+
+	bufs := make([][]byte, 16)
+	for i := range bufs {
+		bufs[i] = make([]byte, 64)
+	}
+	sizes := make([]int, 16)
+	aps := make([]netip.AddrPort, 16)
+
+	_ = srv.SetReadDeadline(time.Now().Add(time.Second))
+	n0, ap0, err := srv.ReadFromUDPAddrPort(bufs[0])
+	if err != nil || n0 != 5 || !ap0.IsValid() {
+		t.Fatalf("read packet 0 failed: n=%d ap=%v err=%v", n0, ap0, err)
+	}
+	sizes[0] = n0
+	aps[0] = ap0
+
+	time.Sleep(10 * time.Millisecond)
+	got := wgDrainUDPBatch(srv, bufs, sizes, aps, 1)
+	if got < 2 {
+		t.Fatalf("expected batch drain >= 2 packets, got %d", got)
+	}
+	for i := 0; i < got; i++ {
+		if sizes[i] != 5 || !aps[i].IsValid() {
+			t.Fatalf("invalid batch slot %d: size=%d ap=%v", i, sizes[i], aps[i])
+		}
+	}
+}
 
