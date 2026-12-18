@@ -1794,9 +1794,9 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \t\t\t\twave2Wait = 700 * time.Millisecond
 \t\t\t}
 \t\t} else {
-\t\t\twave2Wait = rttBudget + 450*time.Millisecond
-\t\t\tif wave2Wait < 950*time.Millisecond {
-\t\t\t\twave2Wait = 950 * time.Millisecond
+\t\t\twave2Wait = rttBudget + 250*time.Millisecond
+\t\t\tif wave2Wait < 750*time.Millisecond {
+\t\t\t\twave2Wait = 750 * time.Millisecond
 \t\t\t}
 \t\t}
 \t}
@@ -1862,7 +1862,8 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t}
 \t\tfromDataHeal := !b.lastHealAt.IsZero() && now.Sub(b.lastHealAt) < 2*time.Second && b.hsStreak <= 1
 \t\tb.hsFromDataHeal = fromDataHeal
-\t\tlinkHealthy := !b.lastRxAt.IsZero() && now.Sub(b.lastRxAt) < 150*time.Second && !b.hsAfterRebind && !fromDataHeal && b.hsStreak <= 1
+\t\t// [V5.9.48] 闲置超过 35s 的连接可能已过家用 NAT64/IPv6 UDP 映射保活期，不再视为高概率热口延后影子竞速
+\t\tlinkHealthy := !b.lastRxAt.IsZero() && now.Sub(b.lastRxAt) < 35*time.Second && !b.hsAfterRebind && !fromDataHeal && b.hsStreak <= 1
 \t\thasFinalMask = hasFinalMask || b.hasFinalMask
 \t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && (b.portFresh || b.hsStreak >= 2 || fromDataHeal || b.lastRxAt.IsZero() || (!b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) >= 15*time.Second))
 \t\tb.portFresh = false
