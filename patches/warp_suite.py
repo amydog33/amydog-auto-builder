@@ -627,17 +627,17 @@ def patch_warp_suite(
 \t\t\t\tb.trickleRx = 0
 \t\t\t\tb.trickleBadHits = 0
 \t\t\t} else {
-\t\t\t\t// 1) [V5.9.21] 链式抗抖防误杀：真活跃链路容忍晚高峰 4.5s/20包 乱序缓冲，避免因单次微突发丢包强行换口打断链式长连接
+\t\t\t\t// 1) [V5.9.40] 真实黑洞快救与防流媒体误杀：有下行载荷(>32B)时绝不误杀；完全零下行且发包停滞 >=3.4s/4.0s 时 6/10 包即可触发快救，消灭单网页 10-15s 卡死
 \t\t\t\trecentRx := !b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) <= 15*time.Second
 \t\t\t\tgapLimit := 3200 * time.Millisecond
 \t\t\t\tstaleLimit := 6000 * time.Millisecond
-\t\t\t\tpktNeed := 16
-\t\t\t\tdurNeed := 3800 * time.Millisecond
+\t\t\t\tpktNeed := 6
+\t\t\t\tdurNeed := 3400 * time.Millisecond
 \t\t\t\tif recentRx {
 \t\t\t\t\tgapLimit = 4200 * time.Millisecond
 \t\t\t\t\tstaleLimit = 7000 * time.Millisecond
-\t\t\t\t\tpktNeed = 20
-\t\t\t\t\tdurNeed = 4500 * time.Millisecond
+\t\t\t\t\tpktNeed = 10
+\t\t\t\t\tdurNeed = 4000 * time.Millisecond
 \t\t\t\t}
 \t\t\t\tidleGap := !b.lastTxDataAt.IsZero() && now.Sub(b.lastTxDataAt) > gapLimit
 \t\t\t\tif idleGap {
@@ -1537,6 +1537,7 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t\t\tb.firstUnackedAt = time.Time{}
 \t\t\tb.lastTxDataAt = time.Time{}
 \t\t\tb.hsStreak = 0
+\t\t\tb.hsStartAt = time.Time{}
 \t\t\tb.backoffStage = 0
 \t\t\tb.backoffUntil = time.Time{}
 \t\t\tb.rebindAfterBackoff = false
@@ -1613,14 +1614,14 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \tif fromDataHeal {
 \t\tshadowWait = 50 * time.Millisecond
 \t} else if primaryFirst {
-\t\tshadowWait = 500 * time.Millisecond
+\t\tshadowWait = 580 * time.Millisecond
 \t\tif ewmaRTT > 0 {
-\t\t\tif dyn := ewmaRTT + 180*time.Millisecond; dyn > shadowWait {
+\t\t\tif dyn := ewmaRTT + 220*time.Millisecond; dyn > shadowWait {
 \t\t\t\tshadowWait = dyn
 \t\t\t}
 \t\t}
-\t\tif shadowWait > 780*time.Millisecond {
-\t\t\tshadowWait = 780 * time.Millisecond
+\t\tif shadowWait > 820*time.Millisecond {
+\t\t\tshadowWait = 820 * time.Millisecond
 \t\t}
 \t} else {
 \t\tif ewmaRTT > 0 {
@@ -1719,7 +1720,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\tb.hsFromDataHeal = fromDataHeal
 \t\tlinkHealthy := !b.lastRxAt.IsZero() && now.Sub(b.lastRxAt) < 150*time.Second && !b.hsAfterRebind && !fromDataHeal && b.hsStreak <= 1
 \t\thasFinalMask = hasFinalMask || b.hasFinalMask
-\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && (b.portFresh || b.hsStreak >= 2 || b.lastRxAt.IsZero())
+\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && (b.portFresh || b.hsStreak >= 2 || b.lastRxAt.IsZero() || (!b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) >= 15*time.Second))
 \t\tb.portFresh = false
 \t\t// 握手启动瞬间清零数据面无回包计时，防止竞速期间误撞
 \t\tb.txUnacked = 0
