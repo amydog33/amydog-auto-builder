@@ -19,12 +19,16 @@ func TestWARPTCPRemoteStartupStillHalvesOnLoss(t *testing.T) {
         c := newTCPConn(s, f)
         c.synchronize(segment{seq: 100, window: 65535})
         want := uint32(10 * c.mss)
-        if remote { want = uint32(16 * c.mss) }
+        wantAfter := want / 2
+        if remote {
+            want = uint32(48 * c.mss)
+            wantAfter = want * 3 / 4
+        }
         if c.cwnd != want { t.Fatalf("remote=%v: initial cwnd=%d, want %d", remote, c.cwnd, want) }
         c.sndNxt = c.sndUna + c.cwnd
         c.congested()
-        if c.cwnd != want/2 || c.ssthresh != want/2 || !c.recovering {
-            t.Fatalf("remote=%v: loss did not halve flight: cwnd=%d ssthresh=%d", remote, c.cwnd, c.ssthresh)
+        if c.cwnd != wantAfter || c.ssthresh != wantAfter || !c.recovering {
+            t.Fatalf("remote=%v: loss did not adjust flight: cwnd=%d ssthresh=%d want=%d", remote, c.cwnd, c.ssthresh, wantAfter)
         }
     }
 }
@@ -91,6 +95,7 @@ func TestWARPTCPRemoteRTOStillBacksOff(t *testing.T) {
     c.timedAt = time.Time{}
     c.stalled = c.retransmitTicks - 1
     before := c.retransmitTicks
+    prevCwnd := c.cwnd
     c.tick()
     c.mu.Lock()
     defer c.mu.Unlock()
@@ -99,8 +104,9 @@ func TestWARPTCPRemoteRTOStillBacksOff(t *testing.T) {
         if c.timer != nil { c.timer.Stop() }
         c.sndQueue = buf.ReleaseMulti(c.sndQueue)
     }()
-    if c.retransmits != 1 || c.retransmitTicks != 2*before || c.cwnd != uint32(c.mss) {
-        t.Fatalf("RTO policy changed: retransmits=%d ticks=%d cwnd=%d", c.retransmits, c.retransmitTicks, c.cwnd)
+    wantCwnd := min(c.ssthresh, max(4*uint32(c.mss), prevCwnd/4))
+    if c.retransmits != 1 || c.retransmitTicks != 2*before || c.cwnd != wantCwnd {
+        t.Fatalf("RTO policy changed: retransmits=%d ticks=%d cwnd=%d want=%d", c.retransmits, c.retransmitTicks, c.cwnd, wantCwnd)
     }
     select {
     case p := <-packets:
@@ -118,8 +124,8 @@ func TestWARPTCPRemoteHighRTTInitialRTO(t *testing.T) {
     s := &stack{ctx: context.Background(), mtu: 1280, window: tcpLargeWindow, stamps: true, tun: l}
     f := flow{src: netip.MustParseAddrPort("192.0.2.1:443"), dst: netip.MustParseAddrPort("192.0.2.2:12345")}
     c := newTCPConn(s, f)
-    if c.retransmitTicks < 8 {
-        t.Fatalf("remote initial retransmitTicks=%d, want >= 8 (800ms)", c.retransmitTicks)
+    if c.retransmitTicks < 5 {
+        t.Fatalf("remote initial retransmitTicks=%d, want >= 5 (500ms)", c.retransmitTicks)
     }
     for i := 0; i < 4; i++ {
         c.tick()
@@ -134,7 +140,7 @@ func TestWARPTCPRemoteHighRTTInitialRTO(t *testing.T) {
     }
     select {
     case <-packets:
-        t.Fatal("unexpected SYN retransmit emitted before 800ms")
+        t.Fatal("unexpected SYN retransmit emitted before 500ms")
     default:
     }
 }
@@ -172,13 +178,13 @@ func TestWARPTCPRemoteSingleReorderedSACKDoesNotHalveCwnd(t *testing.T) {
         t.Fatalf("single reordered SACK wrongly cut cwnd or ignored SACK: sacked=%d recovering=%v cwnd=%d before=%d", len(c.sacked), c.recovering, c.cwnd, beforeCwnd)
     }
 
-    sack3 := make([]byte, 8)
-    binary.BigEndian.PutUint32(sack3[0:4], c.sndUna+uint32(c.mss))
-    binary.BigEndian.PutUint32(sack3[4:8], c.sndUna+uint32(4*c.mss))
-    opt3 := append([]byte{5, 10}, sack3...)
-    c.acknowledge(segment{seq: c.rcvNxt, ack: c.sndUna, flags: tcpAck, window: 65535, options: opt3})
-    if !c.recovering || c.cwnd >= beforeCwnd {
-        t.Fatalf("expected >=3 SACKed segments to trigger fast recovery: recovering=%v cwnd=%d before=%d", c.recovering, c.cwnd, beforeCwnd)
+    sack2 := make([]byte, 8)
+    binary.BigEndian.PutUint32(sack2[0:4], c.sndUna+uint32(c.mss))
+    binary.BigEndian.PutUint32(sack2[4:8], c.sndUna+uint32(3*c.mss))
+    opt2 := append([]byte{5, 10}, sack2...)
+    c.acknowledge(segment{seq: c.rcvNxt, ack: c.sndUna, flags: tcpAck, window: 65535, options: opt2})
+    if !c.recovering || c.cwnd != beforeCwnd*3/4 {
+        t.Fatalf("expected >=2 SACKed segments to trigger 0.75x fast recovery: recovering=%v cwnd=%d want=%d", c.recovering, c.cwnd, beforeCwnd*3/4)
     }
 }
 

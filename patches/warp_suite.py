@@ -1595,33 +1595,32 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \t\t}
 \t}
 
-\t// [V5.9.32] EWMA RTT 自适应竞速：高延迟节点(如 300~500ms)放宽主口等待防首包错位抢跑与 Wave2 误换口抖动；
-\t// 数据面 4.5s 静默自愈(fromDataHeal)已确认原端口疑死，80ms 立刻并发影子端口救活
+\t// [V5.9.34] 激进 RTT 自适应竞速：死口 50ms 瞬起影子口，常规 320ms/500ms 起跑、Wave2 >=950ms 兼顾不误撞与极速抢通
 \t_, ewmaRTT, samples := b.ewmaHealth.Snapshot()
 \tif samples == 0 || ewmaRTT <= 0 {
 \t\tewmaRTT = 0
 \t}
-\tshadowWait := 450 * time.Millisecond
+\tshadowWait := 320 * time.Millisecond
 \tif fromDataHeal {
-\t\tshadowWait = 80 * time.Millisecond
+\t\tshadowWait = 50 * time.Millisecond
 \t} else if primaryFirst {
-\t\tshadowWait = 680 * time.Millisecond
+\t\tshadowWait = 500 * time.Millisecond
 \t\tif ewmaRTT > 0 {
-\t\t\tif dyn := ewmaRTT*2 + 80*time.Millisecond; dyn > shadowWait {
+\t\t\tif dyn := ewmaRTT + 180*time.Millisecond; dyn > shadowWait {
 \t\t\t\tshadowWait = dyn
 \t\t\t}
 \t\t}
-\t\tif shadowWait > 1050*time.Millisecond {
-\t\t\tshadowWait = 1050 * time.Millisecond
+\t\tif shadowWait > 780*time.Millisecond {
+\t\t\tshadowWait = 780 * time.Millisecond
 \t\t}
 \t} else {
 \t\tif ewmaRTT > 0 {
-\t\t\tif dyn := ewmaRTT + 150*time.Millisecond; dyn > shadowWait {
+\t\t\tif dyn := ewmaRTT + 40*time.Millisecond; dyn > shadowWait {
 \t\t\t\tshadowWait = dyn
 \t\t\t}
 \t\t}
-\t\tif shadowWait > 900*time.Millisecond {
-\t\t\tshadowWait = 900 * time.Millisecond
+\t\tif shadowWait > 520*time.Millisecond {
+\t\t\tshadowWait = 520 * time.Millisecond
 \t\t}
 \t}
 \tif !sleepOrStop(shadowWait) {
@@ -1634,21 +1633,21 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \t\tgo b.wgShadowProbe(gen, pkt, addr, startAt, closeCh)
 \t}
 
-\t// Wave 2：确保给予影子端口 >= 2~3 倍单程 RTT 收包窗口，避免高延迟节点被 ForceHandshakeAfterBackoff 过早打断导致 streak=2 换口抖动
-\trttBudget := 550 * time.Millisecond
+\t// Wave 2：确保影子端口至少保留 1.5~2 倍单程 RTT 窗口，避免 350ms 节点被 Wave2 误打断，同时压低总体故障切换耗时
+\trttBudget := 450 * time.Millisecond
 \tif ewmaRTT > 0 {
-\t\tif dyn := ewmaRTT + 220*time.Millisecond; dyn > rttBudget {
+\t\tif dyn := ewmaRTT + 160*time.Millisecond; dyn > rttBudget {
 \t\t\trttBudget = dyn
 \t\t}
 \t}
-\tif rttBudget > 900*time.Millisecond {
-\t\trttBudget = 900 * time.Millisecond
+\tif rttBudget > 700*time.Millisecond {
+\t\trttBudget = 700 * time.Millisecond
 \t}
-\twave2Wait := rttBudget + 300*time.Millisecond
+\twave2Wait := rttBudget + 250*time.Millisecond
 \tif wgEnableRebind && !hasFinalMask {
-\t\twave2Wait = rttBudget + 750*time.Millisecond
-\t\tif wave2Wait < 1250*time.Millisecond {
-\t\t\twave2Wait = 1250 * time.Millisecond
+\t\twave2Wait = rttBudget + 450*time.Millisecond
+\t\tif wave2Wait < 950*time.Millisecond {
+\t\t\twave2Wait = 950 * time.Millisecond
 \t\t}
 \t}
 \tif !sleepOrStop(wave2Wait) {
@@ -2501,7 +2500,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                 q_repls = [
                     (
                         "const netTunQueue = 1024",
-                        "const netTunQueue = 320 // [WG-TUNQ-PRIO-V5.9.32] 收缩普通队列压低缓冲膨胀 + 64包批读 + 严格零乱序高优队列",
+                        "const netTunQueue = 2048 // [WG-TUNQ-PRIO-V5.9.34] 扩容至 2048 防高BDP突发写阻塞 + 64包批读 + 高优独立队列零卡顿",
                     ),
                     (
                         "\tpackets   chan *buf.Buffer\n",

@@ -9,7 +9,7 @@ CI / 本地用法（在 Xray-core 源码根目录执行）：
 import os
 import sys
 
-PATCH_VERSION = "V5.9.33"
+PATCH_VERSION = "V5.9.34"
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
