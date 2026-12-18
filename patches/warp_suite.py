@@ -627,13 +627,18 @@ def patch_warp_suite(
 \t\t\t\tb.trickleRx = 0
 \t\t\t\tb.trickleBadHits = 0
 \t\t\t} else {
-\t\t\t\t// 1) [V5.9.40] 真实黑洞快救与防流媒体误杀：有下行载荷(>32B)时绝不误杀；完全零下行且发包停滞 >=3.4s/4.0s 时 6/10 包即可触发快救，消灭单网页 10-15s 卡死
+\t\t\t\t// 1) [V5.9.41] 真实黑洞快救与防流媒体误杀：有下行载荷(>32B)时绝不误杀；首启尚未收到任何载荷前 4包/1.8s 秒救，建流后保持 6/10包 3.4s/4.0s 防误杀
 \t\t\t\trecentRx := !b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) <= 15*time.Second
 \t\t\t\tgapLimit := 3200 * time.Millisecond
 \t\t\t\tstaleLimit := 6000 * time.Millisecond
 \t\t\t\tpktNeed := 6
 \t\t\t\tdurNeed := 3400 * time.Millisecond
-\t\t\t\tif recentRx {
+\t\t\t\tif b.lastPayloadRxAt.IsZero() {
+\t\t\t\t\tgapLimit = 2200 * time.Millisecond
+\t\t\t\t\tstaleLimit = 4000 * time.Millisecond
+\t\t\t\t\tpktNeed = 4
+\t\t\t\t\tdurNeed = 1800 * time.Millisecond
+\t\t\t\t} else if recentRx {
 \t\t\t\t\tgapLimit = 4200 * time.Millisecond
 \t\t\t\t\tstaleLimit = 7000 * time.Millisecond
 \t\t\t\t\tpktNeed = 10
@@ -1655,9 +1660,16 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \t}
 \twave2Wait := rttBudget + 250*time.Millisecond
 \tif wgEnableRebind && !hasFinalMask {
-\t\twave2Wait = rttBudget + 450*time.Millisecond
-\t\tif wave2Wait < 950*time.Millisecond {
-\t\t\twave2Wait = 950 * time.Millisecond
+\t\tif fromDataHeal {
+\t\t\twave2Wait = rttBudget + 220*time.Millisecond
+\t\t\tif wave2Wait < 700*time.Millisecond {
+\t\t\t\twave2Wait = 700 * time.Millisecond
+\t\t\t}
+\t\t} else {
+\t\t\twave2Wait = rttBudget + 450*time.Millisecond
+\t\t\tif wave2Wait < 950*time.Millisecond {
+\t\t\t\twave2Wait = 950 * time.Millisecond
+\t\t\t}
 \t\t}
 \t}
 \tif !sleepOrStop(wave2Wait) {
