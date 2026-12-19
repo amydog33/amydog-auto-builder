@@ -2830,6 +2830,93 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.32 64包批读与低膨胀零乱序双优先级出口队列 (320普通FIFO + 256 DNS/ICMP/TCP控高优)")
                 else:
                     print(f"  ⚠ [WARP/NetstackQ] {ns_path} 双优先级队列锚点未全匹配，跳过")
+            # [WG-MSS-CLAMP-V5.9.49] 借鉴 Cloudflare WARP/Tailscale 1280 MTU 安全包络与 iptables clamp-mss-to-pmtu：
+            # 对出站 TCP SYN 执行无分配 RFC 1624 MSS 钳位 (IPv4=1240 / IPv6=1220)，根治 PPPoE/IPv6/CGNAT/链式节点分片与 PMTU 黑洞降速
+            if "[WG-MSS-CLAMP-V5.9.49]" in ns_code:
+                print(f"  ✔ [WARP/MSSClamp] {ns_path} 已包含 V5.9.49 出站 TCP SYN MSS 钳位 (幂等跳过)")
+            else:
+                mss_anchor = "\tif isPri {\n\t\tselect {\n\t\tcase tun.priPackets <- packet:"
+                mss_inject = (
+                    "\t// [WG-MSS-CLAMP-V5.9.49] 出站 TCP SYN MSS 安全钳位 (IPv4: 1240, IPv6: 1220 -> 等效 MTU 1280，防分片与 PMTU 黑洞)\n"
+                    "\tif pkt := packet.Bytes(); len(pkt) >= 44 {\n"
+                    "\t\tvar ipHL int\n"
+                    "\t\tvar maxMSS uint16\n"
+                    "\t\tver := pkt[0] >> 4\n"
+                    "\t\tif ver == 4 && pkt[9] == 6 && (pkt[6]&0x1f) == 0 && pkt[7] == 0 {\n"
+                    "\t\t\tipHL = int(pkt[0]&0x0f) * 4\n"
+                    "\t\t\tmaxMSS = 1240\n"
+                    "\t\t} else if ver == 6 && pkt[6] == 6 {\n"
+                    "\t\t\tipHL = 40\n"
+                    "\t\t\tmaxMSS = 1220\n"
+                    "\t\t}\n"
+                    "\t\tif ipHL >= 20 && len(pkt) >= ipHL+20 && (pkt[ipHL+13]&0x02) != 0 {\n"
+                    "\t\t\ttcpHL := int(pkt[ipHL+12]>>4) * 4\n"
+                    "\t\t\toptEnd := ipHL + tcpHL\n"
+                    "\t\t\tif tcpHL > 20 && optEnd <= len(pkt) {\n"
+                    "\t\t\t\tcsumOff := ipHL + 16\n"
+                    "\t\t\t\tupdCsumWord := func(oldW, newW uint16) {\n"
+                    "\t\t\t\t\toldC := uint16(pkt[csumOff])<<8 | uint16(pkt[csumOff+1])\n"
+                    "\t\t\t\t\tsum := uint32(^oldC) + uint32(^oldW) + uint32(newW)\n"
+                    "\t\t\t\t\tfor sum>>16 != 0 {\n"
+                    "\t\t\t\t\t\tsum = (sum & 0xffff) + (sum >> 16)\n"
+                    "\t\t\t\t\t}\n"
+                    "\t\t\t\t\tnc := ^uint16(sum)\n"
+                    "\t\t\t\t\tpkt[csumOff] = byte(nc >> 8)\n"
+                    "\t\t\t\t\tpkt[csumOff+1] = byte(nc)\n"
+                    "\t\t\t\t}\n"
+                    "\t\t\t\tfor opt := ipHL + 20; opt < optEnd; {\n"
+                    "\t\t\t\t\tkind := pkt[opt]\n"
+                    "\t\t\t\t\tif kind == 0 {\n"
+                    "\t\t\t\t\t\tbreak\n"
+                    "\t\t\t\t\t}\n"
+                    "\t\t\t\t\tif kind == 1 {\n"
+                    "\t\t\t\t\t\topt++\n"
+                    "\t\t\t\t\t\tcontinue\n"
+                    "\t\t\t\t\t}\n"
+                    "\t\t\t\t\tif opt+1 >= optEnd {\n"
+                    "\t\t\t\t\t\tbreak\n"
+                    "\t\t\t\t\t}\n"
+                    "\t\t\t\t\tolen := int(pkt[opt+1])\n"
+                    "\t\t\t\t\tif olen < 2 || opt+olen > optEnd {\n"
+                    "\t\t\t\t\t\tbreak\n"
+                    "\t\t\t\t\t}\n"
+                    "\t\t\t\t\tif kind == 2 && olen == 4 {\n"
+                    "\t\t\t\t\t\toff := opt + 2\n"
+                    "\t\t\t\t\t\toldMSS := uint16(pkt[off])<<8 | uint16(pkt[off+1])\n"
+                    "\t\t\t\t\t\tif oldMSS > maxMSS {\n"
+                    "\t\t\t\t\t\t\tif (off-ipHL)%2 == 0 {\n"
+                    "\t\t\t\t\t\t\t\tpkt[off] = byte(maxMSS >> 8)\n"
+                    "\t\t\t\t\t\t\t\tpkt[off+1] = byte(maxMSS)\n"
+                    "\t\t\t\t\t\t\t\tupdCsumWord(oldMSS, maxMSS)\n"
+                    "\t\t\t\t\t\t\t} else {\n"
+                    "\t\t\t\t\t\t\t\toldW1 := uint16(pkt[off-1])<<8 | uint16(pkt[off])\n"
+                    "\t\t\t\t\t\t\t\tnewW1 := uint16(pkt[off-1])<<8 | uint16(byte(maxMSS>>8))\n"
+                    "\t\t\t\t\t\t\t\tvar nextB byte\n"
+                    "\t\t\t\t\t\t\t\tif off+2 < optEnd {\n"
+                    "\t\t\t\t\t\t\t\t\tnextB = pkt[off+2]\n"
+                    "\t\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t\t\toldW2 := uint16(pkt[off+1])<<8 | uint16(nextB)\n"
+                    "\t\t\t\t\t\t\t\tnewW2 := uint16(byte(maxMSS))<<8 | uint16(nextB)\n"
+                    "\t\t\t\t\t\t\t\tpkt[off] = byte(maxMSS >> 8)\n"
+                    "\t\t\t\t\t\t\t\tpkt[off+1] = byte(maxMSS)\n"
+                    "\t\t\t\t\t\t\t\tupdCsumWord(oldW1, newW1)\n"
+                    "\t\t\t\t\t\t\t\tupdCsumWord(oldW2, newW2)\n"
+                    "\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\tbreak\n"
+                    "\t\t\t\t\t}\n"
+                    "\t\t\t\t\topt += olen\n"
+                    "\t\t\t\t}\n"
+                    "\t\t\t}\n"
+                    "\t\t}\n"
+                    "\t}\n"
+                )
+                if mss_anchor in ns_code:
+                    ns_code = ns_code.replace(mss_anchor, mss_inject + mss_anchor, 1)
+                    ns_changed = True
+                    print(f"  ✔ [WARP/MSSClamp] 已在 {ns_path} 注入 V5.9.49 TCP SYN MSS 钳位 (1240/1220, RFC 1624)")
+                else:
+                    print(f"  ⚠ [WARP/MSSClamp] 未能在 {ns_path} 匹配 isPri 锚点，跳过")
             if ns_changed:
                 with open(ns_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(ns_code)
@@ -2914,9 +3001,9 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                 f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &rackOpt)\n"
                 f"{indent}\tminRTO := tcpip.TCPMinRTOOption(250 * time.Millisecond)\n"
                 f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO)\n"
-                f"{indent}\trcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{{Min: 65536, Default: 4 * 1024 * 1024, Max: 8 * 1024 * 1024}}\n"
+                f"{indent}\trcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{{Min: 65536, Default: 4 * 1024 * 1024, Max: 16 * 1024 * 1024}}\n"
                 f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)\n"
-                f"{indent}\tsndBuf := tcpip.TCPSendBufferSizeRangeOption{{Min: 65536, Default: 2 * 1024 * 1024, Max: 8 * 1024 * 1024}}\n"
+                f"{indent}\tsndBuf := tcpip.TCPSendBufferSizeRangeOption{{Min: 65536, Default: 2 * 1024 * 1024, Max: 16 * 1024 * 1024}}\n"
                 f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)\n"
                 f"{indent}\tmodOpt := tcpip.TCPModerateReceiveBufferOption(true)\n"
                 f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &modOpt)\n"
