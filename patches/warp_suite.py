@@ -2767,16 +2767,19 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t}\n"
                         "}",
                         "func (tun *netTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {\n"
-                        "\t// [WG-TUNQ-PRIO-V5.9.32] DNS(53)/ICMP/TCP控制包优先 + 普通UDP严格FIFO + 非阻塞64包攒批读减少通道/加解密锁次数\n"
+                        "\t// [WG-TUNQ-PRIO-V5.9.32] [WG-ACK-FILTER-V5.9.51] DNS(53)/ICMP/TCP控优先(FQ-CoDel公平配额16防饿死载荷) + 批内CAKE纯ACK去重 + 普通UDP严格FIFO\n"
                         "\tif len(bufs) == 0 {\n"
                         "\t\treturn 0, nil\n"
                         "\t}\n"
                         "\tvar first *buf.Buffer\n"
+                        "\tpriTaken := 0\n"
                         "\tselect {\n"
                         "\tcase first = <-tun.priPackets:\n"
+                        "\t\tpriTaken = 1\n"
                         "\tdefault:\n"
                         "\t\tselect {\n"
                         "\t\tcase first = <-tun.priPackets:\n"
+                        "\t\t\tpriTaken = 1\n"
                         "\t\tcase first = <-tun.packets:\n"
                         "\t\tcase <-tun.closed:\n"
                         "\t\t\treturn 0, os.ErrClosed\n"
@@ -2787,20 +2790,30 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\tn := 1\n"
                         "\tfor n < len(bufs) {\n"
                         "\t\tvar next *buf.Buffer\n"
-                        "\t\tselect {\n"
-                        "\t\tcase next = <-tun.priPackets:\n"
-                        "\t\tdefault:\n"
+                        "\t\tif priTaken < 16 {\n"
+                        "\t\t\tselect {\n"
+                        "\t\t\tcase next = <-tun.priPackets:\n"
+                        "\t\t\t\tpriTaken++\n"
+                        "\t\t\tdefault:\n"
+                        "\t\t\t}\n"
+                        "\t\t}\n"
+                        "\t\tif next == nil {\n"
                         "\t\t\tselect {\n"
                         "\t\t\tcase next = <-tun.packets:\n"
                         "\t\t\tdefault:\n"
-                        "\t\t\t\treturn n, nil\n"
+                        "\t\t\t\tselect {\n"
+                        "\t\t\t\tcase next = <-tun.priPackets:\n"
+                        "\t\t\t\t\tpriTaken++\n"
+                        "\t\t\t\tdefault:\n"
+                        "\t\t\t\t\treturn wgCompactRedundantTCPACKs(bufs, sizes, offset, n), nil\n"
+                        "\t\t\t\t}\n"
                         "\t\t\t}\n"
                         "\t\t}\n"
                         "\t\tsizes[n] = copy(bufs[n][offset:], next.Bytes())\n"
                         "\t\tnext.Release()\n"
                         "\t\tn++\n"
                         "\t}\n"
-                        "\treturn n, nil\n"
+                        "\treturn wgCompactRedundantTCPACKs(bufs, sizes, offset, n), nil\n"
                         "}",
                     ),
                     (
@@ -2868,7 +2881,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     for o, n in q_repls:
                         ns_code = ns_code.replace(o, n, 1)
                     ns_changed = True
-                    print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.32 64包批读与低膨胀零乱序双优先级出口队列 (320普通FIFO + 256 DNS/ICMP/TCP控高优)")
+                    print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.51 64包批读+FQ-CoDel 16包配额公平调度+CAKE纯ACK去重 (2048普通FIFO + 256高优)")
                 else:
                     print(f"  ⚠ [WARP/NetstackQ] {ns_path} 双优先级队列锚点未全匹配，跳过")
             # [WG-MSS-CLAMP-V5.9.49] 借鉴 Cloudflare WARP/Tailscale 1280 MTU 安全包络与 iptables clamp-mss-to-pmtu：
