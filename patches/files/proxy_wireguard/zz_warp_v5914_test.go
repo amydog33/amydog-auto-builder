@@ -1,11 +1,15 @@
 package wireguard
 
 import (
+	"bytes"
 	"encoding/binary"
+	"io"
 	"net"
 	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/xtls/xray-core/common/buf"
 )
 
 func TestShadowType2Validation(t *testing.T) {
@@ -156,6 +160,91 @@ func TestWGDrainUDPBatch(t *testing.T) {
 		if sizes[i] != 5 || !aps[i].IsValid() {
 			t.Fatalf("invalid batch slot %d: size=%d ap=%v", i, sizes[i], aps[i])
 		}
+	}
+}
+
+func TestWGSendUDPBatch(t *testing.T) {
+	srv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer srv.Close()
+
+	cli, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen cli udp: %v", err)
+	}
+	defer cli.Close()
+
+	const total = 6
+	pkts := make([][]byte, total)
+	for i := range pkts {
+		pkts[i] = []byte{4, 0, 0, 0, byte(10 + i)}
+	}
+	if err := wgSendUDPBatch(cli, pkts, srv.LocalAddr()); err != nil {
+		t.Fatalf("wgSendUDPBatch failed: %v", err)
+	}
+
+	_ = srv.SetReadDeadline(time.Now().Add(time.Second))
+	tmp := make([]byte, 64)
+	for i := 0; i < total; i++ {
+		n, _, err := srv.ReadFromUDPAddrPort(tmp)
+		if err != nil || n != 5 {
+			t.Fatalf("read batch pkt %d failed: n=%d err=%v", i, n, err)
+		}
+	}
+}
+
+type writeCountingConn struct {
+	net.Conn
+	writes int
+}
+
+func (c *writeCountingConn) Write(p []byte) (int, error) {
+	c.writes++
+	return c.Conn.Write(p)
+}
+
+func TestWGBatchTCPConnCoalesce(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	counted := &writeCountingConn{Conn: c1}
+	wrapped := wrapWGTCPConn(counted)
+	bw := wrapped.(buf.Writer)
+	br := wrapWGTCPConn(c2).(buf.Reader)
+
+	payload := bytes.Repeat([]byte("abcd1234"), 1024) // 8192 bytes -> 4x 2KB buffers
+	mb := buf.MergeBytes(nil, payload)
+	if len(mb) < 4 {
+		t.Fatalf("expected >= 4 buffers, got %d", len(mb))
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- bw.WriteMultiBuffer(mb)
+	}()
+
+	var got []byte
+	for len(got) < len(payload) {
+		rmb, err := br.ReadMultiBuffer()
+		for _, b := range rmb {
+			got = append(got, b.Bytes()...)
+		}
+		buf.ReleaseMulti(rmb)
+		if err != nil && err != io.EOF {
+			t.Fatalf("ReadMultiBuffer error: %v", err)
+		}
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("WriteMultiBuffer error: %v", err)
+	}
+	if counted.writes != 1 {
+		t.Fatalf("expected 4 small buffers coalesced into 1 write, got %d writes", counted.writes)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("coalesced payload mismatch: got=%d want=%d", len(got), len(payload))
 	}
 }
 
