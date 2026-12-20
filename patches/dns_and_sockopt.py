@@ -55,7 +55,7 @@ def patch_dns_and_wg_domain_v585():
                 ),
                 (
                     "\treq.expire = time.Now().Add(time.Second * 8)\n\ts.requests[id] = req",
-                    "\treq.expire = time.Now().Add(time.Second * 15)\n\tdelete(s.recentDone, id)\n\ts.requests[id] = req",
+                    "\treq.expire = time.Now().Add(time.Second * 4)\n\tdelete(s.recentDone, id)\n\ts.requests[id] = req",
                 ),
                 (
                     "\t\ts.udpServer.Dispatch(toDnsContext(ctx, s.address.String()), *s.address, b)",
@@ -364,9 +364,9 @@ def patch_dns_and_wg_domain_v585():
                 "\treturn ret.ips, ret.ttl, ret.error"
             )
             new_fetch = (
-                "\t// [DNS-SWR-DOCHAN-V5.9.22] 借鉴 Xray-core 主线 DoChan + WithoutCancel，防止单个调用方取消导致并发查询全员失败或阻塞\n"
+                "\t// [DNS-SWR-DOCHAN-V5.9.22] [V5.9.53] DoChan + WithoutCancel，缩短死链 Singleflight 上限至 2.6s(仍覆盖 0/500/1200ms 重试)，防止 1.1.1.1 断流拖死其他出站 4~8s\n"
                 "\tch := s.getCacheController().requestGroup.DoChan(key, func() (any, error) {\n"
-                "\t\tsharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)\n"
+                "\t\tsharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2600*time.Millisecond)\n"
                 "\t\tdefer cancel()\n"
                 "\t\treturn doFetch(sharedCtx, s, fqdn, option), nil\n"
                 "\t})\n"
