@@ -427,6 +427,11 @@ def patch_warp_suite(
 \t\t\t\treturn 0, nil
 \t\t\t}
 \t\t\tfor {
+\t\t\t\tselect {
+\t\t\t\tcase <-ch:
+\t\t\t\t\treturn 0, net.ErrClosed
+\t\t\t\tdefault:
+\t\t\t\t}
 \t\t\t\t// [WG-BIND-V5.9.14] 批处理排空影子端口赢得的 Type 2 回包，降低唤醒次数
 \t\t\t\tbatchN := 0
 \t\t\t\tdrainDone := false
@@ -707,6 +712,8 @@ def patch_warp_suite(
 \thealLog := ""
 \tisTrickleTrigger := false
 \tisScheduledRotate := false
+\tvar trickleStamp time.Time
+\tvar sendCloseCh chan struct{}
 \tvar backoffWakeDelay time.Duration
 \tvar backoffWakeClose chan struct{}
 
@@ -718,6 +725,7 @@ def patch_warp_suite(
 \t\tc = b.PacketConn
 \t\tctx = b.ctx
 \t\thealDevice = b.healDevice
+\t\tsendCloseCh = b.closeCh
 \t\tref = b.connRef.Load()
 \t\tchained := false
 \t\tif ref != nil && ref.pc == c {
@@ -739,14 +747,14 @@ def patch_warp_suite(
 \t\t\t}
 \t\t\ttrickleDue := !b.trickleHealAt.IsZero() && now.Sub(b.trickleHealAt) < 6*time.Second
 \t\t\tb.trickleHealAt = time.Time{}
-\t\t\tif wgEnableRebind && b.rebindAfterBackoff {
+\t\t\tif wgEnableRebind && !b.hasFinalMask && b.rebindAfterBackoff {
 \t\t\t\t// 退避结束后的首轮探活：强制换全新端口 + 3x QUIC-short 伪装，避免复用已死旧口
 \t\t\t\tb.rebindAfterBackoff = false
 \t\t\t\tneedRebind = true
 \t\t\t\trebindReason = "[WG-REBIND] post-backoff probe, switched to fresh local UDP port"
 \t\t\t\tb.rebinding = true
 \t\t\t\tb.lastRebind = now
-\t\t\t} else if wgEnableRebind && trickleDue {
+\t\t\t} else if wgEnableRebind && !b.hasFinalMask && trickleDue {
 \t\t\t\t// [V5.6] 极端单向渗漏/限流端口劣化：强制换全新 UDP 四元组，避免 92B Type2 仍在劣化主口回包导致原地死扛
 \t\t\t\tneedRebind = true
 \t\t\t\trebindReason = "[WG-REBIND] degraded trickle port, switched to fresh local UDP port"
@@ -763,7 +771,7 @@ def patch_warp_suite(
 \t\t\t\tb.backoffStage++
 \t\t\t\tstage := b.backoffStage
 \t\t\t\tb.backoffUntil = now.Add(d)
-\t\t\t\tb.rebindAfterBackoff = true
+\t\t\t\tb.rebindAfterBackoff = !b.hasFinalMask
 \t\t\t\tb.hsStreak = 0
 \t\t\t\tb.hsStartAt = time.Time{}
 \t\t\t\tb.hsAttemptAt = time.Time{}
@@ -779,7 +787,7 @@ def patch_warp_suite(
 \t\t\t\tbackoffWakeClose = b.closeCh
 \t\t\t\t_ = b.ewmaHealth.RecordFailure(now)
 \t\t\t\terrors.LogWarning(context.Background(), "[WG-BACKOFF] confirmed cooldown after 2 race cycles (stage "+strconv.Itoa(stage)+"), silent wait ", d)
-\t\t\t} else if wgEnableRebind && b.hsStreak == 2 && (b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 6*time.Second) {
+\t\t\t} else if wgEnableRebind && !b.hasFinalMask && b.hsStreak == 2 && (b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 6*time.Second) {
 \t\t\t\tneedRebind = true
 \t\t\t\trebindReason = "[WG-REBIND] handshake cycle missed (streak=" + strconv.Itoa(b.hsStreak) + "), switched to new local UDP port"
 \t\t\t\tb.rebinding = true
@@ -856,8 +864,9 @@ def patch_warp_suite(
 \t\t\t\t\tb.trickleRx = 0
 \t\t\t\t\tb.trickleBadHits = 0
 \t\t\t\t\tneedDataHeal = true
-\t\t\t\t\tif (b.healFalseStreak >= 2 || b.payloadRxSinceReb == 0) && (b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= healCooldown-2*time.Second) {
+\t\t\t\t\tif !b.hasFinalMask && (b.healFalseStreak >= 2 || b.payloadRxSinceReb == 0) && (b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= healCooldown-2*time.Second) {
 \t\t\t\t\t\tb.trickleHealAt = now
+\t\t\t\t\t\ttrickleStamp = now
 \t\t\t\t\t\tisTrickleTrigger = true
 \t\t\t\t\t\thealLog = "[WG-DATA-HEAL] repeated silent drop, switching to fresh UDP port"
 \t\t\t\t\t} else {
@@ -899,14 +908,18 @@ def patch_warp_suite(
 \t\t\t\t\t\t\tb.trickleStreak++
 \t\t\t\t\t\t\tb.trickleBadHits = 0
 \t\t\t\t\t\t\tb.trickleHealAt = now
+\t\t\t\t\t\t\ttrickleStamp = now
 \t\t\t\t\t\t\tb.txUnacked = 0
 \t\t\t\t\t\t\tb.firstUnackedAt = time.Time{}
 \t\t\t\t\t\t\tb.lastTxDataAt = time.Time{}
 \t\t\t\t\t\t\tb.trickleWinStart = time.Time{}
 \t\t\t\t\t\t\tb.trickleTx = 0
 \t\t\t\t\t\t\tb.trickleRx = 0
-\t\t\t\t\t\t\tneedDataHeal = true
-\t\t\t\t\t\t\tisTrickleTrigger = true
+\t\t\t\t\t\t\tneedDataHeal = !b.hasFinalMask
+\t\t\t\t\t\t\tisTrickleTrigger = !b.hasFinalMask
+\t\t\t\t\t\t\tif b.hasFinalMask {
+\t\t\t\t\t\t\t\tb.trickleHealAt = time.Time{}
+\t\t\t\t\t\t\t}
 \t\t\t\t\t\t\tif severeAuthDrop {
 \t\t\t\t\t\t\t\thealLog = "[WG-TRICKLE-HEAL] BoringTun auth RX loss=" + strconv.Itoa(btLossPct) + "% (rx=" + strconv.FormatUint(btRx, 10) + " miss=" + strconv.FormatUint(btMissed, 10) + "), switching to fresh UDP port"
 \t\t\t\t\t\t\t} else {
@@ -951,9 +964,12 @@ def patch_warp_suite(
 \tif needDataHeal {
 \t\tif wgdevice.TriggerFastHandshake(healDevice) {
 \t\t\terrors.LogWarning(context.Background(), healLog)
-\t\t} else if isTrickleTrigger {
+\t\t}
+\t\tif isTrickleTrigger {
 \t\t\tb.mu.Lock()
-\t\t\tb.trickleHealAt = time.Time{}
+\t\t\tif !b.trickleHealAt.IsZero() && b.trickleHealAt.Equal(trickleStamp) {
+\t\t\t\tb.trickleHealAt = time.Time{}
+\t\t\t}
 \t\t\tb.mu.Unlock()
 \t\t}
 \t\tif !needRebind {
@@ -968,11 +984,8 @@ def patch_warp_suite(
 \t\treturn nil
 \t}
 \tif needRebind {
-\t\tif newConn, rerr := b.swapLocalUDP(ctx, rebindReason, false); rerr == nil && newConn != nil {
+\t\tif newConn, rerr := b.swapLocalUDP(ctx, rebindReason, false, !isScheduledRotate, sendCloseCh); rerr == nil && newConn != nil {
 \t\t\tc = newConn
-\t\t\tb.mu.Lock()
-\t\t\tb.hsAfterRebind = !isScheduledRotate
-\t\t\tb.mu.Unlock()
 \t\t}
 \t}
 \tif c == nil {''',
@@ -1120,7 +1133,8 @@ func (b *bind) onOSRouteChanged() {
 \tc := b.PacketConn
 \tctx := b.ctx
 \tdev := b.healDevice
-\tif c == nil || isWGChainedConn(c) || !wgEnableRebind || b.rebinding || dev == nil {
+\troamCloseCh := b.closeCh
+\tif c == nil || isWGChainedConn(c) || b.hasFinalMask || !wgEnableRebind || b.rebinding || dev == nil {
 \t\tb.mu.Unlock()
 \t\treturn
 \t}
@@ -1147,7 +1161,7 @@ func (b *bind) onOSRouteChanged() {
 \tb.firstUnackedAt = time.Time{}
 \tb.mu.Unlock()
 
-\tif _, err := b.swapLocalUDP(ctx, "[WG-ROUTE-ROAM] OS route changed on stalled link, switched to fresh UDP port", true); err == nil {
+\tif _, err := b.swapLocalUDP(ctx, "[WG-ROUTE-ROAM] OS route changed on stalled link, switched to fresh UDP port", true, true, roamCloseCh); err == nil {
 \t\twgdevice.ForceHandshakeAfterBackoff(dev)
 \t}
 }
@@ -1508,7 +1522,7 @@ func sendWGHandshakeJunk(c net.PacketConn, ep conn.Endpoint) {
 \ttime.Sleep(time.Duration(5+mrand.IntN(8)) * time.Millisecond)
 \terrors.LogDebug(context.Background(), "[WG-JUNK] sent RFC9001 QUIC-Initial(1200B+) + non-mod16 QUIC-Short cover packets on fresh UDP port")
 }
-func (b *bind) swapLocalUDP(ctx context.Context, logMsg string, notifyRoam bool) (net.PacketConn, error) {
+func (b *bind) swapLocalUDP(ctx context.Context, logMsg string, notifyRoam bool, afterRebind bool, expectedCloseCh chan struct{}) (net.PacketConn, error) {
 \trebindCtx := context.Background()
 \tif ctx != nil {
 \t\trebindCtx = context.WithoutCancel(ctx)
@@ -1516,15 +1530,37 @@ func (b *bind) swapLocalUDP(ctx context.Context, logMsg string, notifyRoam bool)
 \tnewConn, rerr := b.listenFunc(rebindCtx)
 \tb.mu.Lock()
 \tb.rebinding = false
-\tif rerr == nil && b.PacketConn != nil {
+\tbindClosed := b.closeCh == nil || (expectedCloseCh != nil && b.closeCh != expectedCloseCh)
+\tif !bindClosed {
+\t\tselect {
+\t\tcase <-b.closeCh:
+\t\t\tbindClosed = true
+\t\tdefault:
+\t\t}
+\t}
+\tif rerr == nil && !bindClosed && b.PacketConn != nil {
 \t\toldConn := b.PacketConn
 \t\ttuneWGUDPBuf(newConn)
 \t\tb.PacketConn = newConn
 \t\tb.connRef.Store(&wgConnRef{pc: newConn, chained: isWGChainedConn(newConn), finalMask: b.hasFinalMask})
 \t\tb.portFresh = true
+\t\tb.hsAfterRebind = afterRebind
 \t\tb.payloadRxSinceReb = 0
 \t\tb.healFalseStreak = 0
 \t\tb.hsWaveRetried = false
+\t\t// [WG-BIND-V5.9.67] 原子作废旧端口在途影子探测与积压 Type 2，彻底消除换口与影子接管互踩裂脑
+\t\tb.hsGen++
+\t\tb.hsAckedGen = b.hsGen
+\t\tif b.shadowType2Ch != nil {
+\t\t\tfor {
+\t\t\t\tselect {
+\t\t\t\tcase <-b.shadowType2Ch:
+\t\t\t\tdefault:
+\t\t\t\t\tgoto drainedShadowCh
+\t\t\t\t}
+\t\t\t}
+\t\tdrainedShadowCh:
+\t\t}
 \t\tnowRot := time.Now()
 \t\tb.lastRebind = nowRot
 \t\tb.portRotateAt = nowRot.Add(time.Duration(720+mrand.IntN(241)) * time.Second)
@@ -1544,6 +1580,8 @@ func (b *bind) swapLocalUDP(ctx context.Context, logMsg string, notifyRoam bool)
 \t}
 \tif rerr != nil {
 \t\terrors.LogWarningInner(context.Background(), rerr, "[WG-REBIND] rebind failed")
+\t} else if bindClosed {
+\t\treturn nil, net.ErrClosed
 \t}
 \treturn nil, rerr
 }
@@ -1641,8 +1679,13 @@ func (b *bind) maybeScheduleSmallDup(p []byte, addr net.Addr) {
 func (b *bind) isHSActive(gen uint64) (net.PacketConn, bool) {
 \tb.mu.Lock()
 \tdefer b.mu.Unlock()
-\tif b.PacketConn == nil || b.hsGen != gen || b.hsAckedGen >= gen {
+\tif b.PacketConn == nil || b.rebinding || b.closeCh == nil || b.hsGen != gen || b.hsAckedGen >= gen {
 \t\treturn nil, false
+\t}
+\tselect {
+\tcase <-b.closeCh:
+\t\treturn nil, false
+\tdefault:
 \t}
 \tif !b.backoffUntil.IsZero() && time.Now().Before(b.backoffUntil) {
 \t\treturn nil, false
@@ -1654,7 +1697,7 @@ func (b *bind) isHSActive(gen uint64) (net.PacketConn, bool) {
 // 谁先收到 Type 2 谁原子接管 b.PacketConn，彻底消除主端口被杀或 120s Rekey 时的裂脑与黑洞。
 func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time.Time, closeCh chan struct{}) {
 \tb.mu.Lock()
-\tif b.PacketConn == nil || b.hsGen != gen || b.hsAckedGen >= gen {
+\tif b.PacketConn == nil || b.rebinding || b.closeCh != closeCh || b.hsGen != gen || b.hsAckedGen >= gen {
 \t\tb.mu.Unlock()
 \t\treturn
 \t}
@@ -1742,7 +1785,15 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t\t\treply := make([]byte, n)
 \t\t\tcopy(reply, buf[:n])
 \t\t\tb.mu.Lock()
-\t\t\tif b.PacketConn == nil || b.hsGen != gen || b.hsAckedGen >= gen {
+\t\t\tprobeAborted := b.PacketConn == nil || b.rebinding || b.closeCh != closeCh || b.hsGen != gen || b.hsAckedGen >= gen
+\t\t\tif !probeAborted {
+\t\t\t\tselect {
+\t\t\t\tcase <-closeCh:
+\t\t\t\t\tprobeAborted = true
+\t\t\t\tdefault:
+\t\t\t\t}
+\t\t\t}
+\t\t\tif probeAborted {
 \t\t\t\tb.mu.Unlock()
 \t\t\t\treturn
 \t\t\t}
@@ -1808,7 +1859,7 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 func (b *bind) canWave2FreshHandshake(gen uint64) (*wgdevice.Device, bool) {
 \tb.mu.Lock()
 \tdefer b.mu.Unlock()
-\tif b.PacketConn == nil || b.hsGen != gen || b.hsAckedGen >= gen || b.hasFinalMask {
+\tif b.PacketConn == nil || b.rebinding || b.hsGen != gen || b.hsAckedGen >= gen || b.hasFinalMask {
 \t\treturn nil, false
 \t}
 \tif !wgEnableRebind || b.healDevice == nil || b.hsStreak != 1 || b.hsWaveRetried {

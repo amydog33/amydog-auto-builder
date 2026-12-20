@@ -53,15 +53,21 @@ func TriggerFastHandshake(target *Device) bool {
 		d.peers.RLock()
 		for _, peer := range d.peers.keyMap {
 			peer.handshake.mutex.Lock()
-			if !peer.handshake.lastSentHandshake.IsZero() {
+			canTrigger := peer.handshake.lastSentHandshake.IsZero()
+			if !canTrigger {
 				since := time.Since(peer.handshake.lastSentHandshake)
-				if since >= 2*time.Second && since < RekeyTimeout {
+				if since >= RekeyTimeout {
+					canTrigger = true
+				} else if since >= 1500*time.Millisecond {
 					peer.handshake.lastSentHandshake = time.Now().Add(-RekeyTimeout - 100*time.Millisecond)
+					canTrigger = true
 				}
 			}
 			peer.handshake.mutex.Unlock()
-			peer.SendHandshakeInitiation(false)
-			triggered = true
+			if canTrigger {
+				peer.SendHandshakeInitiation(false)
+				triggered = true
+			}
 		}
 		d.peers.RUnlock()
 	}
