@@ -215,10 +215,17 @@ func TestWGBatchTCPConnCoalesce(t *testing.T) {
 	bw := wrapped.(buf.Writer)
 	br := wrapWGTCPConn(c2).(buf.Reader)
 
-	payload := bytes.Repeat([]byte("abcd1234"), 1024) // 8192 bytes -> 4x 2KB buffers
-	mb := buf.MergeBytes(nil, payload)
-	if len(mb) < 4 {
-		t.Fatalf("expected >= 4 buffers, got %d", len(mb))
+	var mb buf.MultiBuffer
+	var payload []byte
+	for i := 0; i < 4; i++ {
+		chunk := bytes.Repeat([]byte{byte('a' + i)}, 2048)
+		b := buf.New()
+		_, _ = b.Write(chunk)
+		mb = append(mb, b)
+		payload = append(payload, chunk...)
+	}
+	if len(mb) != 4 {
+		t.Fatalf("expected 4 buffers, got %d", len(mb))
 	}
 
 	errCh := make(chan error, 1)
