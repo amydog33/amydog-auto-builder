@@ -140,6 +140,25 @@ def patch_dns_and_wg_domain_v585():
                 "\treturn\n"
                 "}"
             )
+            pcc_unwrap_methods = (
+                "\n\n// [WG-PCC-UNWRAP-V5.9.62] 允许 bind.go/tx_batch_linux.go 穿透统计包装层直调 *net.UDPConn 批收发，并精确补记流量计数\n"
+                "func (c *PacketCounterConnection) UnwrapUDPConn() *net.UDPConn {\n"
+                "\tif uc, ok := c.PacketConn.(*net.UDPConn); ok {\n"
+                "\t\treturn uc\n"
+                "\t}\n"
+                "\treturn nil\n"
+                "}\n\n"
+                "func (c *PacketCounterConnection) AddReadBytes(n int64) {\n"
+                "\tif n > 0 && c.ReadCounter != nil {\n"
+                "\t\tc.ReadCounter.Add(n)\n"
+                "\t}\n"
+                "}\n\n"
+                "func (c *PacketCounterConnection) AddWriteBytes(n int64) {\n"
+                "\tif n > 0 && c.WriteCounter != nil {\n"
+                "\t\tc.WriteCounter.Add(n)\n"
+                "\t}\n"
+                "}"
+            )
             new_pcc = (
                 old_pcc
                 + "\n\nfunc (c *PacketCounterConnection) SetReadBuffer(bytes int) error {\n"
@@ -156,11 +175,29 @@ def patch_dns_and_wg_domain_v585():
                 + "\t}\n"
                 + "\treturn nil\n"
                 + "}"
+                + pcc_unwrap_methods
+            )
+            pcc_wbuf_tail = (
+                "func (c *PacketCounterConnection) SetWriteBuffer(bytes int) error {\n"
+                "\ttype wbufSetter interface{ SetWriteBuffer(int) error }\n"
+                "\tif s, ok := c.PacketConn.(wbufSetter); ok {\n"
+                "\t\treturn s.SetWriteBuffer(bytes)\n"
+                "\t}\n"
+                "\treturn nil\n"
+                "}"
             )
             if "[WG-CLIENT-V5.9.5]" in ccode:
-                if old_reserved not in ccode:
-                    raise RuntimeError(f"❌ [WARP/Client-V5.9.25] 未能在 {wg_client_path} 匹配 bind.reserved 锚点")
-                ccode = ccode.replace(old_reserved, new_reserved, 1)
+                if "SetFinalMask(" not in ccode:
+                    if old_reserved not in ccode:
+                        raise RuntimeError(f"❌ [WARP/Client-V5.9.25] 未能在 {wg_client_path} 匹配 bind.reserved 锚点")
+                    ccode = ccode.replace(old_reserved, new_reserved, 1)
+                if "UnwrapUDPConn()" not in ccode:
+                    if pcc_wbuf_tail in ccode:
+                        ccode = ccode.replace(pcc_wbuf_tail, pcc_wbuf_tail + pcc_unwrap_methods, 1)
+                    elif old_pcc in ccode:
+                        ccode = ccode.replace(old_pcc, old_pcc + pcc_unwrap_methods, 1)
+                    else:
+                        raise RuntimeError(f"❌ [WARP/Client-V5.9.62] 未能在 {wg_client_path} 匹配 PacketCounterConnection 锚点")
             else:
                 if old_proc not in ccode or old_dial not in ccode or old_udp_dial not in ccode or old_setctx not in ccode or old_reserved not in ccode or old_pcc not in ccode:
                     raise RuntimeError(f"❌ [WARP/Client-V5.9.25] 未能在 {wg_client_path} 匹配锚点")
@@ -174,7 +211,7 @@ def patch_dns_and_wg_domain_v585():
                 )
             with open(wg_client_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(ccode)
-            print(f"  ✔ [WARP/Client-V5.9.25] 已为 {wg_client_path} 启用 PreserveTargetDomain、bind.ctx 隔离、FinalMask 同步与 4MB UDP Buffer 透传")
+            print(f"  ✔ [WARP/Client-V5.9.62] 已为 {wg_client_path} 启用 PreserveTargetDomain、bind.ctx 隔离、FinalMask 同步、UDP Buffer 与 PacketCounterConnection 批收发透传")
 
     # C) app/proxyman/outbound/handler.go: 仅对实现 PreserveTargetDomain() 的 WireGuard TCP 跳过单 IP 随机预解析
     ob_path = os.path.join("app", "proxyman", "outbound", "handler.go")

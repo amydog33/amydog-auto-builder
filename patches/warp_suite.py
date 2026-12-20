@@ -418,6 +418,18 @@ def patch_warp_suite(
 \t\t\t\tvar addr0 net.Addr
 \t\t\t\tvar err error
 \t\t\t\tuc, isUDP := cur.(*net.UDPConn)
+\t\t\t\tvar rxStats interface{ AddReadBytes(int64) }
+\t\t\t\tif !isUDP {
+\t\t\t\t\tif uw, ok := cur.(interface{ UnwrapUDPConn() *net.UDPConn }); ok {
+\t\t\t\t\t\tif inner := uw.UnwrapUDPConn(); inner != nil {
+\t\t\t\t\t\t\tuc = inner
+\t\t\t\t\t\t\tisUDP = true
+\t\t\t\t\t\t\tif rc, rok := cur.(interface{ AddReadBytes(int64) }); rok {
+\t\t\t\t\t\t\t\trxStats = rc
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t}
+\t\t\t\t\t}
+\t\t\t\t}
 \t\t\t\tif isUDP {
 \t\t\t\t\tn0, aps[0], err = uc.ReadFromUDPAddrPort(bufs[0])
 \t\t\t\t} else {
@@ -450,13 +462,27 @@ def patch_warp_suite(
 \t\t\t\tbatchN = 1
 \t\t\t\tsizes[0] = n0
 \t\t\t\tif isUDP {
+\t\t\t\t\tvar rxBytes int64
+\t\t\t\t\tif n0 > 0 {
+\t\t\t\t\t\trxBytes = int64(n0)
+\t\t\t\t\t}
 \t\t\t\t\tep0 := b.getCachedRxEndpointAP(aps[0])
 \t\t\t\t\tif ep0 == nil {
+\t\t\t\t\t\tif rxStats != nil && rxBytes > 0 {
+\t\t\t\t\t\t\trxStats.AddReadBytes(rxBytes)
+\t\t\t\t\t\t}
 \t\t\t\t\t\tcontinue
 \t\t\t\t\t}
 \t\t\t\t\teps[0] = ep0
 \t\t\t\t\tif len(bufs) > 1 {
 \t\t\t\t\t\tdrained := wgDrainUDPBatch(uc, bufs, sizes, aps, 1)
+\t\t\t\t\t\tif rxStats != nil {
+\t\t\t\t\t\t\tfor i := 1; i < drained; i++ {
+\t\t\t\t\t\t\t\tif sizes[i] > 0 {
+\t\t\t\t\t\t\t\t\trxBytes += int64(sizes[i])
+\t\t\t\t\t\t\t\t}
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t}
 \t\t\t\t\t\tvalidN := 1
 \t\t\t\t\t\tfor i := 1; i < drained; i++ {
 \t\t\t\t\t\t\tep := b.getCachedRxEndpointAP(aps[i])
@@ -476,6 +502,9 @@ def patch_warp_suite(
 \t\t\t\t\t\t\tvalidN++
 \t\t\t\t\t\t}
 \t\t\t\t\t\tbatchN = validN
+\t\t\t\t\t}
+\t\t\t\t\tif rxStats != nil && rxBytes > 0 {
+\t\t\t\t\t\trxStats.AddReadBytes(rxBytes)
 \t\t\t\t\t}
 \t\t\t\t} else {
 \t\t\t\t\tep0 := b.getCachedRxEndpoint(addr0)
@@ -3063,81 +3092,208 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
             r'^([ \t]*)(?:if\s+)?(?:[a-zA-Z0-9_,\s]+:?=\s*)?([a-zA-Z0-9_.]+)\.CreateNIC(?:WithOptions)?\s*\(',
             re.MULTILINE,
         )
+        def _wrap_createnic_ep(src: str, q_cap: int):
+            """Safely wrap the 2nd argument (LinkEndpoint) of CreateNIC/CreateNICWithOptions."""
+            m = re.search(r'\.CreateNIC(?:WithOptions)?\s*\(', src)
+            if not m:
+                return src, False
+            open_idx = m.end() - 1
+            depth = 0
+            comma_positions = []
+            close_idx = -1
+            i = open_idx
+            n = len(src)
+            while i < n:
+                ch = src[i]
+                if ch == '(':
+                    depth += 1
+                elif ch == ')':
+                    depth -= 1
+                    if depth == 0:
+                        close_idx = i
+                        break
+                elif ch == ',' and depth == 1:
+                    comma_positions.append(i)
+                i += 1
+            if close_idx == -1 or not comma_positions:
+                return src, False
+            arg2_start = comma_positions[0] + 1
+            arg2_end = comma_positions[1] if len(comma_positions) >= 2 else close_idx
+            raw_arg2 = src[arg2_start:arg2_end]
+            ep_expr = raw_arg2.strip()
+            if not ep_expr or "wgWrapBackpressureEP(" in ep_expr:
+                return src, False
+            lead_ws = raw_arg2[:len(raw_arg2) - len(raw_arg2.lstrip())]
+            trail_ws = raw_arg2[len(raw_arg2.rstrip()):]
+            wrapped = f"{lead_ws}wgWrapBackpressureEP({ep_expr}, {q_cap}){trail_ws}"
+            return src[:arg2_start] + wrapped + src[arg2_end:], True
+
+        bp_helper_code = """
+// [WG-BP-CHAN-V5.9.62] 为 gVisor channel.Endpoint 提供有界阻塞背压，防止突发队列满静默尾丢触发 TCP 拥塞崩塌；关闭/超时立刻放行杜绝死锁
+type wgBPChannelEP struct {
+\t*channel.Endpoint
+\tcap    int
+\tclosed atomic.Bool
+}
+
+func wgWrapBackpressureEP(ep stack.LinkEndpoint, qCap int) stack.LinkEndpoint {
+\tif qCap <= 0 {
+\t\treturn ep
+\t}
+\tch, ok := any(ep).(*channel.Endpoint)
+\tif !ok || ch == nil {
+\t\treturn ep
+\t}
+\treturn &wgBPChannelEP{Endpoint: ch, cap: qCap}
+}
+
+func (e *wgBPChannelEP) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+\tneed := pkts.Len()
+\tif need > 0 && !e.closed.Load() && e.Endpoint.IsAttached() {
+\t\tvar deadline time.Time
+\t\twait := 100 * time.Microsecond
+\t\tfor spin := 0; e.Endpoint.NumQueued()+need > e.cap; spin++ {
+\t\t\tif e.closed.Load() || !e.Endpoint.IsAttached() {
+\t\t\t\tbreak
+\t\t\t}
+\t\t\tif spin < 2 {
+\t\t\t\truntime.Gosched()
+\t\t\t\tcontinue
+\t\t\t}
+\t\t\tif deadline.IsZero() {
+\t\t\t\tdeadline = time.Now().Add(12 * time.Millisecond)
+\t\t\t} else if time.Now().After(deadline) {
+\t\t\t\tbreak
+\t\t\t}
+\t\t\ttime.Sleep(wait)
+\t\t\tif wait < time.Millisecond {
+\t\t\t\twait *= 2
+\t\t\t\tif wait > time.Millisecond {
+\t\t\t\t\twait = time.Millisecond
+\t\t\t\t}
+\t\t\t}
+\t\t}
+\t}
+\treturn e.Endpoint.WritePackets(pkts)
+}
+
+func (e *wgBPChannelEP) Close() {
+\te.closed.Store(true)
+\te.Endpoint.Close()
+}
+"""
+
         for fp in gv_targets:
             with open(fp, "r", encoding="utf-8") as f:
                 code = f.read()
-            if "[WG-GVISOR-SPEED-V4.2]" in code:
-                gv_patched_files += 1
-                print(f"  ✔ [WARP/gVisor-Stack] {fp} 已包含 V4.2 协议栈调优 (幂等跳过)")
-                continue
             if "gvisor.dev/gvisor/pkg/tcpip" not in code or ".CreateNIC" not in code:
                 continue
 
-            m_nic = createnic_re.search(code)
-            if not m_nic:
-                continue
+            changed_gv = False
+            if "[WG-GVISOR-SPEED-V4.2]" in code:
+                gv_patched_files += 1
+                print(f"  ✔ [WARP/gVisor-Stack] {fp} 已包含 V4.2 协议栈调优 (幂等跳过)")
+            else:
+                m_nic = createnic_re.search(code)
+                if not m_nic:
+                    continue
 
-            indent = m_nic.group(1)
-            stack_var = m_nic.group(2)
+                indent = m_nic.group(1)
+                stack_var = m_nic.group(2)
 
-            # 确保导入 time / tcpip / tcp
-            for req_pkg in (
-                '"time"',
-                '"gvisor.dev/gvisor/pkg/tcpip"',
-                '"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"',
-            ):
-                if req_pkg not in code:
-                    code, n_imp = re.subn(
-                        r'(import\s*\(\s*\r?\n)',
-                        r'\1\t' + req_pkg + '\n',
-                        code,
-                        count=1,
-                    )
-                    if n_imp == 0:
-                        print(f"  ⚠ [WARP/gVisor-Stack] {fp} 缺少 {req_pkg} 且无法自动补 import，跳过")
-                        code = None
-                        break
-            if code is None:
-                continue
+                # 确保导入 time / tcpip / tcp
+                for req_pkg in (
+                    '"time"',
+                    '"gvisor.dev/gvisor/pkg/tcpip"',
+                    '"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"',
+                ):
+                    if req_pkg not in code:
+                        code, n_imp = re.subn(
+                            r'(import\s*\(\s*\r?\n)',
+                            r'\1\t' + req_pkg + '\n',
+                            code,
+                            count=1,
+                        )
+                        if n_imp == 0:
+                            print(f"  ⚠ [WARP/gVisor-Stack] {fp} 缺少 {req_pkg} 且无法自动补 import，跳过")
+                            code = None
+                            break
+                if code is None:
+                    continue
 
-            m_nic = createnic_re.search(code)
-            if not m_nic:
-                continue
+                m_nic = createnic_re.search(code)
+                if not m_nic:
+                    continue
 
-            inject_block = (
-                f"{indent}{{ // [WG-GVISOR-SPEED-V4.2]\n"
-                f"{indent}\tsackOpt := tcpip.TCPSACKEnabled(true)\n"
-                f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &sackOpt)\n"
-                f"{indent}\tdelayOpt := tcpip.TCPDelayEnabled(false)\n"
-                f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &delayOpt)\n"
-                f"{indent}\tccOpt := tcpip.CongestionControlOption(\"cubic\")\n"
-                f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &ccOpt)\n"
-                f"{indent}\trackOpt := tcpip.TCPRecovery(tcpip.TCPRACKLossDetection)\n"
-                f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &rackOpt)\n"
-                f"{indent}\tminRTO := tcpip.TCPMinRTOOption(250 * time.Millisecond)\n"
-                f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO)\n"
-                f"{indent}\trcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{{Min: 65536, Default: 8 * 1024 * 1024, Max: 32 * 1024 * 1024}}\n"
-                f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)\n"
-                f"{indent}\tsndBuf := tcpip.TCPSendBufferSizeRangeOption{{Min: 65536, Default: 6 * 1024 * 1024, Max: 32 * 1024 * 1024}}\n"
-                f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)\n"
-                f"{indent}\tmodOpt := tcpip.TCPModerateReceiveBufferOption(true)\n"
-                f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &modOpt)\n"
-                f"{indent}}}\n"
-            )
-            pos = m_nic.start()
-            code = code[:pos] + inject_block + code[pos:]
+                inject_block = (
+                    f"{indent}{{ // [WG-GVISOR-SPEED-V4.2]\n"
+                    f"{indent}\tsackOpt := tcpip.TCPSACKEnabled(true)\n"
+                    f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &sackOpt)\n"
+                    f"{indent}\tdelayOpt := tcpip.TCPDelayEnabled(false)\n"
+                    f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &delayOpt)\n"
+                    f"{indent}\tccOpt := tcpip.CongestionControlOption(\"cubic\")\n"
+                    f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &ccOpt)\n"
+                    f"{indent}\trackOpt := tcpip.TCPRecovery(tcpip.TCPRACKLossDetection)\n"
+                    f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &rackOpt)\n"
+                    f"{indent}\tminRTO := tcpip.TCPMinRTOOption(250 * time.Millisecond)\n"
+                    f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO)\n"
+                    f"{indent}\trcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{{Min: 65536, Default: 8 * 1024 * 1024, Max: 32 * 1024 * 1024}}\n"
+                    f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)\n"
+                    f"{indent}\tsndBuf := tcpip.TCPSendBufferSizeRangeOption{{Min: 65536, Default: 6 * 1024 * 1024, Max: 32 * 1024 * 1024}}\n"
+                    f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)\n"
+                    f"{indent}\tmodOpt := tcpip.TCPModerateReceiveBufferOption(true)\n"
+                    f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &modOpt)\n"
+                    f"{indent}}}\n"
+                )
+                pos = m_nic.start()
+                code = code[:pos] + inject_block + code[pos:]
 
-            # 扩容过小的 TUN channel 队列（256/512/1024/2048 -> 8192）
-            code = re.sub(
-                r'channel\.New\(\s*(?:256|512|1024|2048)\s*,',
-                'channel.New(8192,',
-                code,
-            )
+                # 扩容过小的 TUN channel 队列（256/512/1024/2048 -> 8192）
+                code = re.sub(
+                    r'channel\.New\(\s*(?:256|512|1024|2048)\s*,',
+                    'channel.New(8192,',
+                    code,
+                )
+                changed_gv = True
+                gv_patched_files += 1
+                print(f"  ✔ [WARP/gVisor-Stack] 已向 {fp} ({stack_var}) 注入 V5.9.61 协议栈高速套件 (Cubic0.85+RACK+SACK+8M/6M/32M窗+8192队列)")
 
-            with open(fp, "w", encoding="utf-8", newline="\n") as f:
-                f.write(code)
-            gv_patched_files += 1
-            print(f"  ✔ [WARP/gVisor-Stack] 已向 {fp} ({stack_var}) 注入 V5.9.61 协议栈高速套件 (Cubic0.85+RACK+SACK+8M/6M/32M窗+8192队列)")
+            # [WG-BP-CHAN-V5.9.62] 仅对实际使用 channel.New 的文件在 CreateNIC 参数处挂接有界阻塞背压包装
+            if "[WG-BP-CHAN-V5.9.62]" in code:
+                print(f"  ✔ [WARP/gVisor-BP] {fp} 已包含 V5.9.62 channel.Endpoint 有界背压包装 (幂等跳过)")
+            elif "channel.New(" in code and '"gvisor.dev/gvisor/pkg/tcpip/link/channel"' in code:
+                m_qcap = re.search(r'channel\.New\(\s*(\d+)\s*,', code)
+                q_cap = int(m_qcap.group(1)) if m_qcap else 8192
+                bp_code, wrapped_ok = _wrap_createnic_ep(code, q_cap)
+                if wrapped_ok:
+                    imp_ok = True
+                    for req_pkg in (
+                        '"runtime"',
+                        '"sync/atomic"',
+                        '"time"',
+                        '"gvisor.dev/gvisor/pkg/tcpip"',
+                        '"gvisor.dev/gvisor/pkg/tcpip/stack"',
+                    ):
+                        if req_pkg not in bp_code:
+                            bp_code, n_imp = re.subn(
+                                r'(import\s*\(\s*\r?\n)',
+                                r'\1\t' + req_pkg + '\n',
+                                bp_code,
+                                count=1,
+                            )
+                            if n_imp == 0:
+                                imp_ok = False
+                                break
+                    if imp_ok:
+                        code = bp_code.rstrip() + "\n" + bp_helper_code
+                        changed_gv = True
+                        print(f"  ✔ [WARP/gVisor-BP] 已为 {fp} 挂接 V5.9.62 channel.Endpoint 有界阻塞背压 (cap={q_cap}, 12ms上限防死锁)")
+                    else:
+                        print(f"  ⚠ [WARP/gVisor-BP] {fp} 缺少导入块，跳过背压包装")
+
+            if changed_gv:
+                with open(fp, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(code)
 
         if gv_patched_files == 0:
             print("  ⚠ [WARP/gVisor-Stack] 未匹配到 WireGuard gVisor CreateNIC 位置，请检查源码")
