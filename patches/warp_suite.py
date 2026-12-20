@@ -52,24 +52,24 @@ def patch_warp_suite(
                     tc_code = f.read()
                 orig_tc = tc_code
 
-                tc_code, n1 = re.subn(r"\bInitialCwnd\s*=\s*\d+\b", "InitialCwnd = 32", tc_code)
+                tc_code, n1 = re.subn(r"\bInitialCwnd\s*=\s*\d+\b", "InitialCwnd = 48", tc_code)
                 patched_cwnd += n1
 
-                # 借鉴 sing-box / gVisor LFN: 扩充默认收发窗口与上限，消除长肥网络千兆吞吐瓶颈
-                tc_code, n_rbuf = re.subn(r"\bDefaultReceiveBufferSize\s*=\s*1\s*<<\s*20\b", "DefaultReceiveBufferSize = 2 << 20", tc_code)
-                tc_code, n_sbuf = re.subn(r"\bDefaultSendBufferSize\s*=\s*1\s*<<\s*20\b", "DefaultSendBufferSize = 2 << 20", tc_code)
-                tc_code, n_mbuf = re.subn(r"\bMaxBufferSize\s*=\s*4\s*<<\s*20\b", "MaxBufferSize = 16 << 20", tc_code)
+                # 借鉴 sing-box / gVisor LFN: 扩充默认收发窗口与上限，匹配 236~378ms 高 BDP 链路吞吐
+                tc_code, n_rbuf = re.subn(r"\bDefaultReceiveBufferSize\s*=\s*1\s*<<\s*20\b", "DefaultReceiveBufferSize = 8 << 20", tc_code)
+                tc_code, n_sbuf = re.subn(r"\bDefaultSendBufferSize\s*=\s*1\s*<<\s*20\b", "DefaultSendBufferSize = 6 << 20", tc_code)
+                tc_code, n_mbuf = re.subn(r"\bMaxBufferSize\s*=\s*4\s*<<\s*20\b", "MaxBufferSize = 32 << 20", tc_code)
                 patched_cc += n_rbuf + n_sbuf + n_mbuf
 
                 if fname == "cubic.go":
-                    tc_code, n2 = re.subn(r"(\b[bB]eta\s*[:=]\s*)0\.\d+\b", r"\g<1>0.80", tc_code)
+                    tc_code, n2 = re.subn(r"(\b[bB]eta\s*[:=]\s*)0\.\d+\b", r"\g<1>0.85", tc_code)
                     tc_code, n3 = re.subn(r"(\bC\s*[:=]\s*)0\.4\b", r"\g<1>0.50", tc_code)
                     patched_cc += n2 + n3
 
                 if tc_code != orig_tc:
                     with open(fpath, "w", encoding="utf-8", newline="\n") as f:
                         f.write(tc_code)
-            print(f"  ✔ [WARP/gVisor] InitialCwnd=32 ({patched_cwnd} 处)，Cubic Beta=0.80+C=0.50 ({patched_cc} 处)")
+            print(f"  ✔ [WARP/gVisor] InitialCwnd=48 ({patched_cwnd} 处)，Cubic Beta=0.85+C=0.50+8M/6M/32M窗 ({patched_cc} 处)")
         else:
             print("  ⚠ [WARP/gVisor] 未找到 gVisor 源码目录，跳过 TCP 调优")
 
@@ -1158,9 +1158,9 @@ func tuneWGUDPBuf(c net.PacketConn) {
 \t\tSetWriteBuffer(int) error
 \t}
 \tif s, ok := c.(bufSetter); ok {
-\t\t// [V5.9.46] 借鉴 mihomo/wireguard-go 实践，将 UDP Socket 收发缓冲提升至 7 MiB 吸收突发批包零尾丢
-\t\t_ = s.SetReadBuffer(7 * 1024 * 1024)
-\t\t_ = s.SetWriteBuffer(7 * 1024 * 1024)
+\t\t// [V5.9.61] 将 UDP Socket 收发缓冲提升至 12 MiB（系统上限自动裁剪），匹配 8MB/32MB gVisor 窗口突发吸收零尾丢
+\t\t_ = s.SetReadBuffer(12 * 1024 * 1024)
+\t\t_ = s.SetWriteBuffer(12 * 1024 * 1024)
 \t}
 }
 
@@ -2191,7 +2191,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     "\t\t\t\t\tz := elem.nonce ^ uint64(time.Now().UnixNano())\n"
                     "\t\t\t\t\tz = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9\n"
                     "\t\t\t\t\tz = (z ^ (z >> 27)) * 0x94d049bb133111eb\n"
-                    "\t\t\t\t\tmod := uint64(8)\n"
+                    "\t\t\t\t\tmod := uint64(4) // [V5.9.61] 小TCP/微UDP打散收紧至 0~48B，减少 HTTP/2/TLS 突发冗余字节放大\n"
                     "\t\t\t\t\tif isPureAck {\n"
                     "\t\t\t\t\t\tmod = 3\n"
                     "\t\t\t\t\t}\n"
@@ -3116,9 +3116,9 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                 f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &rackOpt)\n"
                 f"{indent}\tminRTO := tcpip.TCPMinRTOOption(250 * time.Millisecond)\n"
                 f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO)\n"
-                f"{indent}\trcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{{Min: 65536, Default: 4 * 1024 * 1024, Max: 16 * 1024 * 1024}}\n"
+                f"{indent}\trcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{{Min: 65536, Default: 8 * 1024 * 1024, Max: 32 * 1024 * 1024}}\n"
                 f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)\n"
-                f"{indent}\tsndBuf := tcpip.TCPSendBufferSizeRangeOption{{Min: 65536, Default: 2 * 1024 * 1024, Max: 16 * 1024 * 1024}}\n"
+                f"{indent}\tsndBuf := tcpip.TCPSendBufferSizeRangeOption{{Min: 65536, Default: 6 * 1024 * 1024, Max: 32 * 1024 * 1024}}\n"
                 f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)\n"
                 f"{indent}\tmodOpt := tcpip.TCPModerateReceiveBufferOption(true)\n"
                 f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &modOpt)\n"
@@ -3127,17 +3127,17 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
             pos = m_nic.start()
             code = code[:pos] + inject_block + code[pos:]
 
-            # 扩容过小的 TUN channel 队列（256/512/1024/2048 -> 4096）
+            # 扩容过小的 TUN channel 队列（256/512/1024/2048 -> 8192）
             code = re.sub(
                 r'channel\.New\(\s*(?:256|512|1024|2048)\s*,',
-                'channel.New(4096,',
+                'channel.New(8192,',
                 code,
             )
 
             with open(fp, "w", encoding="utf-8", newline="\n") as f:
                 f.write(code)
             gv_patched_files += 1
-            print(f"  ✔ [WARP/gVisor-Stack] 已向 {fp} ({stack_var}) 注入 V4.2 协议栈高速套件 (Cubic+RACK+SACK+4M/8M窗)")
+            print(f"  ✔ [WARP/gVisor-Stack] 已向 {fp} ({stack_var}) 注入 V5.9.61 协议栈高速套件 (Cubic0.85+RACK+SACK+8M/6M/32M窗+8192队列)")
 
         if gv_patched_files == 0:
             print("  ⚠ [WARP/gVisor-Stack] 未匹配到 WireGuard gVisor CreateNIC 位置，请检查源码")
