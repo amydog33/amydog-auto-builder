@@ -2555,7 +2555,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\ttnet.cache.Cache(host, saddrs, cacheTTL)\n"
                         "\ttnet.saveStaleCache(host, saddrs)",
                     ),
-                    # 7) DialContext TCP 并发竞速：90ms 启动下一候选，最多同时四条，失败即补位，并启用 32KB/64KB 批处理读写包装消除 2KB 碎包与锁争抢。
+                    # 7) DialContext TCP 并发竞速：220ms 启动下一候选，最多同时四条，失败即补位，直接返回原生 net.Conn（V5.9.54 回退包装与 90ms 激进发包）。
                     (
                         "\tvar firstErr error\n"
                         "\tfor i, addr := range addrs {",
@@ -2564,7 +2564,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\tif err != nil {\n"
                         "\t\t\treturn nil, err\n"
                         "\t\t}\n"
-                        "\t\treturn wrapWGTCPConn(c), nil\n"
+                        "\t\treturn c, nil\n"
                         "\t}\n"
                         "\tif matches[1] == \"tcp\" && len(addrs) > 1 {\n"
                         "\t\tconst maxConc = 4\n"
@@ -2642,7 +2642,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\t}\n"
                         "\t\tstartDial(0)\n"
                         "\t\tnextIdx = 1\n"
-                        "\t\tstagger := time.NewTimer(90 * time.Millisecond)\n"
+                        "\t\tstagger := time.NewTimer(220 * time.Millisecond)\n"
                         "\t\tstaggerActive := true\n"
                         "\t\tstopStagger := func() {\n"
                         "\t\t\tif staggerActive {\n"
@@ -2657,7 +2657,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\t}\n"
                         "\t\tresetStagger := func() {\n"
                         "\t\t\tstopStagger()\n"
-                        "\t\t\tstagger.Reset(90 * time.Millisecond)\n"
+                        "\t\t\tstagger.Reset(220 * time.Millisecond)\n"
                         "\t\t\tstaggerActive = true\n"
                         "\t\t}\n"
                         "\t\tdefer stopStagger()\n"
@@ -2672,7 +2672,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\t\t\tinFlight--\n"
                         "\t\t\t\tif r.c != nil {\n"
                         "\t\t\t\t\tpromoteWin(r.idx)\n"
-                        "\t\t\t\t\treturn wrapWGTCPConn(r.c), nil\n"
+                        "\t\t\t\t\treturn r.c, nil\n"
                         "\t\t\t\t}\n"
                         "\t\t\t\tif heErr == nil {\n"
                         "\t\t\t\t\theErr = r.err\n"
@@ -2718,7 +2718,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     for old, new in ns_replacements:
                         ns_code = ns_code.replace(old, new, 1)
                     ns_changed = True
-                    print(f"  ✔ [WARP/NetstackV5.9.14] 已为 {ns_path} 注入 Singleflight + SWR 缓存 + DNS 对冲去重 + 80/280ms 双栈收集 + 90ms Happy Eyeballs")
+                    print(f"  ✔ [WARP/NetstackV5.9.14] 已为 {ns_path} 注入 Singleflight + SWR 缓存 + DNS 对冲去重 + 80/280ms 双栈收集 + 220ms Happy Eyeballs")
                 else:
                     missing = [idx for idx, (old, _) in enumerate(ns_replacements, 1) if old not in ns_code]
                     raise RuntimeError(f"[WARP/NetstackV583] {ns_path} 锚点 {missing} 未匹配，停止构建")
@@ -2891,14 +2891,11 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
             else:
                 mss_anchor = "\tif isPri {\n\t\tselect {\n\t\tcase tun.priPackets <- packet:"
                 mss_inject = (
-                    "\t// [WG-MSS-CLAMP-V5.9.49] [V5.9.50] 按 tun.MTU() 自适应 TCP SYN MSS 钳位 (MTU<=1280 取 1240/1220；高 MTU 节点自动放宽至 1360/1340 保留满载荷效率)\n"
+                    "\t// [WG-MSS-CLAMP-V5.9.49] [V5.9.54] 固定 1280 安全 MTU 包络 (IPv4=1240 / IPv6=1220)，根治移动 IPv6/PPPoE/CGNAT 节点 PMTU 黑洞导致小包 DNS 通但网页打不开\n"
                     "\tif pkt := packet.Bytes(); len(pkt) >= 44 {\n"
                     "\t\tvar ipHL int\n"
                     "\t\tvar maxMSS uint16\n"
-                    "\t\teffMTU := 1280\n"
-                    "\t\tif m, merr := tun.MTU(); merr == nil && m > 1280 {\n"
-                    "\t\t\teffMTU = min(m, 1400)\n"
-                    "\t\t}\n"
+                    "\t\tconst effMTU = 1280\n"
                     "\t\tver := pkt[0] >> 4\n"
                     "\t\tif ver == 4 && pkt[9] == 6 && (pkt[6]&0x1f) == 0 && pkt[7] == 0 {\n"
                     "\t\t\tipHL = int(pkt[0]&0x0f) * 4\n"
@@ -2972,7 +2969,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                 if mss_anchor in ns_code:
                     ns_code = ns_code.replace(mss_anchor, mss_inject + mss_anchor, 1)
                     ns_changed = True
-                    print(f"  ✔ [WARP/MSSClamp] 已在 {ns_path} 注入 V5.9.50 按 MTU 自适应 TCP SYN MSS 钳位 (1240~1360, RFC 1624)")
+                    print(f"  ✔ [WARP/MSSClamp] 已在 {ns_path} 注入 V5.9.54 固定 1280 安全 MTU TCP SYN MSS 钳位 (1240/1220, RFC 1624)")
                 else:
                     print(f"  ⚠ [WARP/MSSClamp] 未能在 {ns_path} 匹配 isPri 锚点，跳过")
             if ns_changed:
