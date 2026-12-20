@@ -759,7 +759,7 @@ def patch_warp_suite(
 \t\t\t\t} else if b.healFalseStreak >= 2 {
 \t\t\t\t\thealCooldown = 60 * time.Second
 \t\t\t\t}
-\t\t\t\thasRecentPayload := !b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) <= 2800*time.Millisecond
+\t\t\t\thasRecentPayload := !b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) <= 3500*time.Millisecond
 \t\t\t\tif b.txUnacked >= pktNeed && !b.firstUnackedAt.IsZero() &&
 \t\t\t\t\tnow.Sub(b.firstUnackedAt) >= durNeed &&
 \t\t\t\t\t!hasRecentPayload &&
@@ -795,7 +795,7 @@ def patch_warp_suite(
 \t\t\t\t\t\tuploadHealthy := btFresh && btRx >= 6 && btLossPct < 35
 \t\t\t\t\t\tsevereAuthDrop := btFresh && (btRx+btMissed) >= 60 && ((btLossPct >= 88 && btRx < 16) || btLossPct >= 93)
 \t\t\t\t\t\thasRecentPayload := !b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) <= 5*time.Second
-\t\t\t\t\t\ttrueBlackhole := !hasRecentPayload && wRx == 0 && wTx >= 36
+\t\t\t\t\t\ttrueBlackhole := !hasRecentPayload && wRx == 0 && wTx >= 48
 \t\t\t\t\t\tif severeAuthDrop || trueBlackhole {
 \t\t\t\t\t\t\tb.trickleBadHits++
 \t\t\t\t\t\t} else if btFresh || wRx >= 1 || hasRecentPayload {
@@ -809,7 +809,8 @@ def patch_warp_suite(
 \t\t\t\t\t\t}
 \t\t\t\t\t\tif b.trickleBadHits >= 3 && (severeAuthDrop || trueBlackhole) &&
 \t\t\t\t\t\t\t(b.lastTrickleHealAt.IsZero() || now.Sub(b.lastTrickleHealAt) >= trickleCooldown) &&
-\t\t\t\t\t\t\t(b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 25*time.Second) {
+\t\t\t\t\t\t\t(b.lastHealAt.IsZero() || now.Sub(b.lastHealAt) >= 45*time.Second) &&
+\t\t\t\t\t\t\t(b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 45*time.Second) {
 \t\t\t\t\t\t\tb.lastTrickleHealAt = now
 \t\t\t\t\t\t\tb.lastHealAt = now
 \t\t\t\t\t\t\tb.trickleStreak++
@@ -1759,14 +1760,14 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \t}
 \tshadowWait := 380 * time.Millisecond
 \tif fromDataHeal {
-\t\tshadowWait = 280 * time.Millisecond
+\t\tshadowWait = 380 * time.Millisecond
 \t\tif ewmaRTT > 0 {
-\t\t\tif dyn := ewmaRTT + 80*time.Millisecond; dyn > shadowWait {
+\t\t\tif dyn := ewmaRTT + 180*time.Millisecond; dyn > shadowWait {
 \t\t\t\tshadowWait = dyn
 \t\t\t}
 \t\t}
-\t\tif shadowWait > 480*time.Millisecond {
-\t\t\tshadowWait = 480 * time.Millisecond
+\t\tif shadowWait > 650*time.Millisecond {
+\t\t\tshadowWait = 650 * time.Millisecond
 \t\t}
 \t} else if primaryFirst {
 \t\tshadowWait = 600 * time.Millisecond
@@ -1917,9 +1918,9 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t// [V5.9.48] 闲置超过 35s 的连接可能已过家用 NAT64/IPv6 UDP 映射保活期，不再视为高概率热口延后影子竞速
 \t\tlinkHealthy := !b.lastRxAt.IsZero() && now.Sub(b.lastRxAt) < 35*time.Second && !b.hsAfterRebind && !fromDataHeal && b.hsStreak <= 1
 \t\thasFinalMask = hasFinalMask || b.hasFinalMask
-\t\t// [WG-DUAL-HS-V5.9.56] 首轮主口保留诱饵防裸 Type1 阻断；Wave2 重试或 streak>=2 换口主口改为纯净 Type1，防止假 QUIC Initial 触发 NAT64/DPI 整口丢弃
-\t\tuseCleanHS := b.hsWaveRetried || b.hsStreak >= 2
-\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && !useCleanHS && (b.portFresh || fromDataHeal || b.lastRxAt.IsZero() || (!b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) >= 15*time.Second))
+\t\t// [WG-DUAL-HS-V5.9.56] [V5.9.60] 首轮冷启动主口保留诱饵防裸 Type1 阻断；Wave2 重试、streak>=2 换口或同口 DATA-HEAL 探活改为纯净 Type1，消除假 QUIC 诱发主口丢包与无谓换口
+\t\tuseCleanHS := b.hsWaveRetried || b.hsStreak >= 2 || fromDataHeal
+\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && !useCleanHS && (b.portFresh || b.lastRxAt.IsZero() || (!b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) >= 15*time.Second))
 \t\tb.portFresh = false
 \t\t// 握手启动瞬间清零数据面无回包计时，防止竞速期间误撞
 \t\tb.txUnacked = 0
@@ -2321,7 +2322,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\tif len(usable) == 0 {\n"
                         "\t\tusable = tnet.dnsServers\n"
                         "\t}\n"
-                        "\t// [WG-NETSTACK-V5.9.14] [V5.9.45] 280ms 对冲补查：单 DNS 服务器也支持 280ms 丢包补查自愈，覆盖前 2 台后仅对 usable[2:] 补查\n"
+                        "\t// [WG-NETSTACK-V5.9.14] [V5.9.59] 450ms 对冲补查 + 1800ms 单次超时：适配 236~378ms RTT 节点避免 280ms 误触发双发与 1.48s 早产 DNS 超时\n"
                         "\tfallbackServers := usable\n"
                         "\tif len(usable) >= 1 {\n"
                         "\t\ttype hedgeRes struct {\n"
@@ -2335,7 +2336,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\thCh := make(chan hedgeRes, 2)\n"
                         "\t\tlaunch := func(srv netip.Addr) {\n"
                         "\t\t\tgo func() {\n"
-                        "\t\t\t\tp, h, e := tnet.exchange(hCtx, srv, q, 1200*time.Millisecond)\n"
+                        "\t\t\t\tp, h, e := tnet.exchange(hCtx, srv, q, 1800*time.Millisecond)\n"
                         "\t\t\t\thCh <- hedgeRes{p: p, h: h, srv: srv.String(), err: e}\n"
                         "\t\t\t}()\n"
                         "\t\t}\n"
@@ -2346,7 +2347,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\tlaunch(usable[0])\n"
                         "\t\tpending := 1\n"
                         "\t\thedged := false\n"
-                        "\t\thTimer := time.NewTimer(280 * time.Millisecond)\n"
+                        "\t\thTimer := time.NewTimer(450 * time.Millisecond)\n"
                         "\t\tfor pending > 0 {\n"
                         "\t\t\tvar hr hedgeRes\n"
                         "\t\t\tif !hedged {\n"
@@ -2406,7 +2407,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t}\n"
                         "\tfor i := 0; i < 1 && ctx.Err() == nil && len(fallbackServers) > 0; i++ {\n"
                         "\t\tfor _, server := range fallbackServers {\n"
-                        "\t\t\tp, h, err := tnet.exchange(ctx, server, q, 1200*time.Millisecond /* [WG-DNS-1200MS] */)",
+                        "\t\t\tp, h, err := tnet.exchange(ctx, server, q, 1800*time.Millisecond /* [WG-DNS-1800MS] */)",
                     ),
                     # 3) LookupContextHost 入口增加 Singleflight 去重 (同毫秒并发请求共享 1 次查询)
                     (
