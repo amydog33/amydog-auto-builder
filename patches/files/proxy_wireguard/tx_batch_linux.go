@@ -32,9 +32,19 @@ func wgSendUDPBatch(c net.PacketConn, bufs [][]byte, addr net.Addr) error {
 		return nil
 	}
 
+	laddr, _ := uc.LocalAddr().(*net.UDPAddr)
 	isV4Sock := false
-	if laddr, ok := uc.LocalAddr().(*net.UDPAddr); ok && laddr != nil && laddr.IP.To4() != nil {
-		isV4Sock = true
+	if laddr != nil && laddr.IP != nil {
+		isV4Sock = laddr.IP.To4() != nil
+	} else if uaddr, ok := addr.(*net.UDPAddr); ok && uaddr != nil && uaddr.IP != nil {
+		isV4Sock = uaddr.IP.To4() != nil
+	}
+	var p4 *ipv4.PacketConn
+	var p6 *ipv6.PacketConn
+	if isV4Sock {
+		p4 = ipv4.NewPacketConn(uc)
+	} else {
+		p6 = ipv6.NewPacketConn(uc)
 	}
 
 	var msgBuf [64]ipv4.Message
@@ -56,23 +66,15 @@ func wgSendUDPBatch(c net.PacketConn, bufs [][]byte, addr net.Addr) error {
 		for sent < len(chunk) {
 			var n int
 			var err error
-			if isV4Sock {
-				n, err = ipv4.NewPacketConn(uc).WriteBatch(msgBuf[sent:len(chunk)], 0)
+			if p4 != nil {
+				n, err = p4.WriteBatch(msgBuf[sent:len(chunk)], 0)
 			} else {
-				n, err = ipv6.NewPacketConn(uc).WriteBatch(msgBuf[sent:len(chunk)], 0)
+				n, err = p6.WriteBatch(msgBuf[sent:len(chunk)], 0)
 			}
 			if n > 0 {
 				sent += n
 			}
-			if err != nil {
-				for i := sent; i < len(chunk); i++ {
-					if _, werr := uc.WriteTo(chunk[i], addr); werr != nil {
-						return werr
-					}
-				}
-				break
-			}
-			if n == 0 {
+			if err != nil || n == 0 {
 				for i := sent; i < len(chunk); i++ {
 					if _, werr := uc.WriteTo(chunk[i], addr); werr != nil {
 						return werr

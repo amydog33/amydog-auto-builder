@@ -912,7 +912,7 @@ def patch_warp_suite(
                     tx_anchor,
                     "\tdstUDP := b.getCachedUDPAddr(ep)\n"
                     "\tif !isHandshake && isData && payloadPkts == len(bufs) && len(bufs) > 1 {\n"
-                    "\t\t// [WG-RESERVED-BATCH-FIX-V5.9.55] 批发送快路径必须写入 WARP 3字节 reserved client_id，否则远端静默丢弃全部多包批次\n"
+                    "\t\t// [WG-BATCH-TX-V5.9.58] 批发送快路径先统一写入 WARP 3字节 reserved client_id，再交由 sendmmsg/逐包发送\n"
                     "\t\tfor i := range bufs {\n"
                     "\t\t\tif len(bufs[i]) > 3 {\n"
                     "\t\t\t\tbufs[i][1] = 0\n"
@@ -1605,7 +1605,8 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t\t}
 \t}()
 
-\tif wgEnableJunk {
+\t// [WG-DUAL-HS-V5.9.56] 影子口与主口互补交替：奇数轮(首轮主口已发诱饵)发纯净 Type1，偶数轮发诱饵 Type1，兼容严查伪装 QUIC 的 NAT64/DPI 与查裸 Type1 的 ISP
+\tif wgEnableJunk && (gen%2 == 0) {
 \t\tif _, ok := b.isHSActive(gen); !ok {
 \t\t\treturn
 \t\t}
@@ -1916,7 +1917,9 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t// [V5.9.48] 闲置超过 35s 的连接可能已过家用 NAT64/IPv6 UDP 映射保活期，不再视为高概率热口延后影子竞速
 \t\tlinkHealthy := !b.lastRxAt.IsZero() && now.Sub(b.lastRxAt) < 35*time.Second && !b.hsAfterRebind && !fromDataHeal && b.hsStreak <= 1
 \t\thasFinalMask = hasFinalMask || b.hasFinalMask
-\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && (b.portFresh || b.hsStreak >= 2 || fromDataHeal || b.lastRxAt.IsZero() || (!b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) >= 15*time.Second))
+\t\t// [WG-DUAL-HS-V5.9.56] 首轮主口保留诱饵防裸 Type1 阻断；Wave2 重试或 streak>=2 换口主口改为纯净 Type1，防止假 QUIC Initial 触发 NAT64/DPI 整口丢弃
+\t\tuseCleanHS := b.hsWaveRetried || b.hsStreak >= 2
+\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && !useCleanHS && (b.portFresh || fromDataHeal || b.lastRxAt.IsZero() || (!b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) >= 15*time.Second))
 \t\tb.portFresh = false
 \t\t// 握手启动瞬间清零数据面无回包计时，防止竞速期间误撞
 \t\tb.txUnacked = 0
@@ -1931,7 +1934,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t\tc = b.PacketConn
 \t\t}
 \t\tb.mu.Unlock()
-\t\tif wgEnableJunk && !hasFinalMask && addr != nil {
+\t\tif wgEnableJunk && !hasFinalMask && !useCleanHS && addr != nil {
 \t\t\tif needPreDecoy {
 \t\t\t\t// [WG-WARP-ANTIBLOCK-V5.9.43] 借鉴 AmneziaWG I1/I2 多包诱饵列：RFC9001 QUIC Initial(1200B+) + QUIC Handshake/0-RTT(非mod16) 打散 148B Type 1 指纹
 \t\t\t\t_, _ = c.WriteTo(buildQUICInitialPacket(), addr)
@@ -1952,7 +1955,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\tif err == nil && closeCh != nil {
 \t\t\tgo b.adaptiveWGHandshake(myGen, pktCopy, addr, now, linkHealthy, fromDataHeal, hasFinalMask, closeCh)
 \t\t}
-\t\tif err == nil && (wgEnableObfs || wgEnableJunk) && !hasFinalMask && addr != nil {
+\t\tif err == nil && (wgEnableObfs || wgEnableJunk) && !hasFinalMask && !useCleanHS && addr != nil {
 \t\t\tb.scheduleWGDelayedPacket(time.Duration(1+mrand.IntN(5))*time.Millisecond, addr, closeCh, buildQUICShortPacket)
 \t\t}
 \t\treturn n, err
@@ -2784,7 +2787,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t}\n"
                         "}",
                         "func (tun *netTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {\n"
-                        "\t// [WG-TUNQ-PRIO-V5.9.32] [WG-ACK-FILTER-V5.9.51] DNS(53)/ICMP/TCP控优先(FQ-CoDel公平配额16防饿死载荷) + 批内CAKE纯ACK去重 + 普通UDP严格FIFO\n"
+                        "\t// [WG-TUNQ-PRIO-V5.9.32] [WG-ACK-FILTER-V5.9.58] 64包批读 + DNS(53)/ICMP/TCP控优先(FQ-CoDel公平配额16防饿死载荷) + 窗口跃迁安全CAKE纯ACK去重 + 普通UDP严格FIFO\n"
                         "\tif len(bufs) == 0 {\n"
                         "\t\treturn 0, nil\n"
                         "\t}\n"
@@ -2898,86 +2901,125 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     for o, n in q_repls:
                         ns_code = ns_code.replace(o, n, 1)
                     ns_changed = True
-                    print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.51 64包批读+FQ-CoDel 16包配额公平调度+CAKE纯ACK去重 (2048普通FIFO + 256高优)")
+                    print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.58 64包批读+FQ-CoDel 16包配额公平调度+窗口跃迁安全CAKE纯ACK去重 (2048普通FIFO + 256高优)")
                 else:
                     print(f"  ⚠ [WARP/NetstackQ] {ns_path} 双优先级队列锚点未全匹配，跳过")
-            # [WG-MSS-CLAMP-V5.9.49] 借鉴 Cloudflare WARP/Tailscale 1280 MTU 安全包络与 iptables clamp-mss-to-pmtu：
-            # 对出站 TCP SYN 执行无分配 RFC 1624 MSS 钳位 (IPv4=1240 / IPv6=1220)，根治 PPPoE/IPv6/CGNAT/链式节点分片与 PMTU 黑洞降速
-            if "[WG-MSS-CLAMP-V5.9.49]" in ns_code:
-                print(f"  ✔ [WARP/MSSClamp] {ns_path} 已包含 V5.9.49 出站 TCP SYN MSS 钳位 (幂等跳过)")
+            # [WG-MSS-CLAMP-V5.9.58] 借鉴 iptables --tcp-flags SYN,RST SYN -j TCPMSS 与 gVisor TXChecksumOffload 规范：
+            # 1) 严格按 IP 头 totalLen 截断，防止缓冲尾部填充字节污染奇偏移校验和；
+            # 2) 改包前先全量校验 TCP 伪首部校验和，若遇到 offload/未计算校验和(0)则直接跳过绝不破坏原包；
+            # 3) 兼容小于 1280 的用户 MTU，上限钳位至 Cloudflare WARP/Tailscale 安全 1280 包络。
+            if "[WG-MSS-CLAMP-V5.9.58]" in ns_code:
+                print(f"  ✔ [WARP/MSSClamp] {ns_path} 已包含 V5.9.58 校验和预检型 TCP SYN MSS 钳位 (幂等跳过)")
             else:
                 mss_anchor = "\tif isPri {\n\t\tselect {\n\t\tcase tun.priPackets <- packet:"
                 mss_inject = (
-                    "\t// [WG-MSS-CLAMP-V5.9.49] [V5.9.54] 固定 1280 安全 MTU 包络 (IPv4=1240 / IPv6=1220)，根治移动 IPv6/PPPoE/CGNAT 节点 PMTU 黑洞导致小包 DNS 通但网页打不开\n"
+                    "\t// [WG-MSS-CLAMP-V5.9.58] 校验和预检 + IP totalLen 严格边界 + SYN,RST==SYN + min(tun.MTU(),1280) 安全钳位\n"
                     "\tif pkt := packet.Bytes(); len(pkt) >= 44 {\n"
-                    "\t\tvar ipHL int\n"
+                    "\t\tvar ipHL, totalLen int\n"
                     "\t\tvar maxMSS uint16\n"
-                    "\t\tconst effMTU = 1280\n"
+                    "\t\teffMTU := 1280\n"
+                    "\t\tif m, merr := tun.MTU(); merr == nil && m > 0 && m < effMTU {\n"
+                    "\t\t\teffMTU = m\n"
+                    "\t\t}\n"
                     "\t\tver := pkt[0] >> 4\n"
                     "\t\tif ver == 4 && pkt[9] == 6 && (pkt[6]&0x1f) == 0 && pkt[7] == 0 {\n"
                     "\t\t\tipHL = int(pkt[0]&0x0f) * 4\n"
-                    "\t\t\tmaxMSS = uint16(effMTU - 40)\n"
+                    "\t\t\ttotalLen = int(pkt[2])<<8 | int(pkt[3])\n"
+                    "\t\t\tif ipHL >= 20 && totalLen >= ipHL+20 && totalLen <= len(pkt) && effMTU > 40 {\n"
+                    "\t\t\t\tmaxMSS = uint16(effMTU - 40)\n"
+                    "\t\t\t}\n"
                     "\t\t} else if ver == 6 && pkt[6] == 6 {\n"
                     "\t\t\tipHL = 40\n"
-                    "\t\t\tmaxMSS = uint16(effMTU - 60)\n"
+                    "\t\t\tpl := int(pkt[4])<<8 | int(pkt[5])\n"
+                    "\t\t\ttotalLen = 40 + pl\n"
+                    "\t\t\tif pl >= 20 && totalLen <= len(pkt) && effMTU > 60 {\n"
+                    "\t\t\t\tmaxMSS = uint16(effMTU - 60)\n"
+                    "\t\t\t}\n"
                     "\t\t}\n"
-                    "\t\tif ipHL >= 20 && len(pkt) >= ipHL+20 && (pkt[ipHL+13]&0x02) != 0 {\n"
+                    "\t\tif maxMSS >= 536 && (pkt[ipHL+13]&0x06) == 0x02 {\n"
                     "\t\t\ttcpHL := int(pkt[ipHL+12]>>4) * 4\n"
                     "\t\t\toptEnd := ipHL + tcpHL\n"
-                    "\t\t\tif tcpHL > 20 && optEnd <= len(pkt) {\n"
-                    "\t\t\t\tcsumOff := ipHL + 16\n"
-                    "\t\t\t\tupdCsumWord := func(oldW, newW uint16) {\n"
-                    "\t\t\t\t\toldC := uint16(pkt[csumOff])<<8 | uint16(pkt[csumOff+1])\n"
-                    "\t\t\t\t\tsum := uint32(^oldC) + uint32(^oldW) + uint32(newW)\n"
-                    "\t\t\t\t\tfor sum>>16 != 0 {\n"
-                    "\t\t\t\t\t\tsum = (sum & 0xffff) + (sum >> 16)\n"
-                    "\t\t\t\t\t}\n"
-                    "\t\t\t\t\tnc := ^uint16(sum)\n"
-                    "\t\t\t\t\tpkt[csumOff] = byte(nc >> 8)\n"
-                    "\t\t\t\t\tpkt[csumOff+1] = byte(nc)\n"
-                    "\t\t\t\t}\n"
-                    "\t\t\t\tfor opt := ipHL + 20; opt < optEnd; {\n"
-                    "\t\t\t\t\tkind := pkt[opt]\n"
-                    "\t\t\t\t\tif kind == 0 {\n"
-                    "\t\t\t\t\t\tbreak\n"
-                    "\t\t\t\t\t}\n"
-                    "\t\t\t\t\tif kind == 1 {\n"
-                    "\t\t\t\t\t\topt++\n"
-                    "\t\t\t\t\t\tcontinue\n"
-                    "\t\t\t\t\t}\n"
-                    "\t\t\t\t\tif opt+1 >= optEnd {\n"
-                    "\t\t\t\t\t\tbreak\n"
-                    "\t\t\t\t\t}\n"
-                    "\t\t\t\t\tolen := int(pkt[opt+1])\n"
-                    "\t\t\t\t\tif olen < 2 || opt+olen > optEnd {\n"
-                    "\t\t\t\t\t\tbreak\n"
-                    "\t\t\t\t\t}\n"
-                    "\t\t\t\t\tif kind == 2 && olen == 4 {\n"
-                    "\t\t\t\t\t\toff := opt + 2\n"
-                    "\t\t\t\t\t\toldMSS := uint16(pkt[off])<<8 | uint16(pkt[off+1])\n"
-                    "\t\t\t\t\t\tif oldMSS > maxMSS {\n"
-                    "\t\t\t\t\t\t\tif (off-ipHL)%2 == 0 {\n"
-                    "\t\t\t\t\t\t\t\tpkt[off] = byte(maxMSS >> 8)\n"
-                    "\t\t\t\t\t\t\t\tpkt[off+1] = byte(maxMSS)\n"
-                    "\t\t\t\t\t\t\t\tupdCsumWord(oldMSS, maxMSS)\n"
-                    "\t\t\t\t\t\t\t} else {\n"
-                    "\t\t\t\t\t\t\t\toldW1 := uint16(pkt[off-1])<<8 | uint16(pkt[off])\n"
-                    "\t\t\t\t\t\t\t\tnewW1 := uint16(pkt[off-1])<<8 | uint16(byte(maxMSS>>8))\n"
-                    "\t\t\t\t\t\t\t\tvar nextB byte\n"
-                    "\t\t\t\t\t\t\t\tif off+2 < len(pkt) {\n"
-                    "\t\t\t\t\t\t\t\t\tnextB = pkt[off+2]\n"
-                    "\t\t\t\t\t\t\t\t}\n"
-                    "\t\t\t\t\t\t\t\toldW2 := uint16(pkt[off+1])<<8 | uint16(nextB)\n"
-                    "\t\t\t\t\t\t\t\tnewW2 := uint16(byte(maxMSS))<<8 | uint16(nextB)\n"
-                    "\t\t\t\t\t\t\t\tpkt[off] = byte(maxMSS >> 8)\n"
-                    "\t\t\t\t\t\t\t\tpkt[off+1] = byte(maxMSS)\n"
-                    "\t\t\t\t\t\t\t\tupdCsumWord(oldW1, newW1)\n"
-                    "\t\t\t\t\t\t\t\tupdCsumWord(oldW2, newW2)\n"
-                    "\t\t\t\t\t\t\t}\n"
+                    "\t\t\tcsumOff := ipHL + 16\n"
+                    "\t\t\tif tcpHL > 20 && optEnd <= totalLen {\n"
+                    "\t\t\t\toldC := uint16(pkt[csumOff])<<8 | uint16(pkt[csumOff+1])\n"
+                    "\t\t\t\tif oldC != 0 {\n"
+                    "\t\t\t\t\t// 校验完整 TCP 伪首部校验和，若遇到 TXChecksumOffload/异常布局则跳过不改包\n"
+                    "\t\t\t\t\ttcpLen := totalLen - ipHL\n"
+                    "\t\t\t\t\tvar vsum uint32\n"
+                    "\t\t\t\t\tif ver == 4 {\n"
+                    "\t\t\t\t\t\tfor k := 12; k < 20; k += 2 {\n"
+                    "\t\t\t\t\t\t\tvsum += uint32(pkt[k])<<8 | uint32(pkt[k+1])\n"
                     "\t\t\t\t\t\t}\n"
-                    "\t\t\t\t\t\tbreak\n"
+                    "\t\t\t\t\t} else {\n"
+                    "\t\t\t\t\t\tfor k := 8; k < 40; k += 2 {\n"
+                    "\t\t\t\t\t\t\tvsum += uint32(pkt[k])<<8 | uint32(pkt[k+1])\n"
+                    "\t\t\t\t\t\t}\n"
                     "\t\t\t\t\t}\n"
-                    "\t\t\t\t\topt += olen\n"
+                    "\t\t\t\t\tvsum += 6 + uint32(tcpLen)\n"
+                    "\t\t\t\t\tfor k := ipHL; k+1 < totalLen; k += 2 {\n"
+                    "\t\t\t\t\t\tvsum += uint32(pkt[k])<<8 | uint32(pkt[k+1])\n"
+                    "\t\t\t\t\t}\n"
+                    "\t\t\t\t\tif tcpLen%2 == 1 {\n"
+                    "\t\t\t\t\t\tvsum += uint32(pkt[totalLen-1]) << 8\n"
+                    "\t\t\t\t\t}\n"
+                    "\t\t\t\t\tfor vsum>>16 != 0 {\n"
+                    "\t\t\t\t\t\tvsum = (vsum & 0xffff) + (vsum >> 16)\n"
+                    "\t\t\t\t\t}\n"
+                    "\t\t\t\t\tif uint16(vsum) == 0xffff {\n"
+                    "\t\t\t\t\t\tupdCsumWord := func(oldW, newW uint16) {\n"
+                    "\t\t\t\t\t\t\tcurC := uint16(pkt[csumOff])<<8 | uint16(pkt[csumOff+1])\n"
+                    "\t\t\t\t\t\t\tcs := uint32(^curC) + uint32(^oldW) + uint32(newW)\n"
+                    "\t\t\t\t\t\t\tfor cs>>16 != 0 {\n"
+                    "\t\t\t\t\t\t\t\tcs = (cs & 0xffff) + (cs >> 16)\n"
+                    "\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t\tnc := ^uint16(cs)\n"
+                    "\t\t\t\t\t\t\tpkt[csumOff] = byte(nc >> 8)\n"
+                    "\t\t\t\t\t\t\tpkt[csumOff+1] = byte(nc)\n"
+                    "\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\tfor opt := ipHL + 20; opt < optEnd; {\n"
+                    "\t\t\t\t\t\t\tkind := pkt[opt]\n"
+                    "\t\t\t\t\t\t\tif kind == 0 {\n"
+                    "\t\t\t\t\t\t\t\tbreak\n"
+                    "\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t\tif kind == 1 {\n"
+                    "\t\t\t\t\t\t\t\topt++\n"
+                    "\t\t\t\t\t\t\t\tcontinue\n"
+                    "\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t\tif opt+1 >= optEnd {\n"
+                    "\t\t\t\t\t\t\t\tbreak\n"
+                    "\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t\tolen := int(pkt[opt+1])\n"
+                    "\t\t\t\t\t\t\tif olen < 2 || opt+olen > optEnd {\n"
+                    "\t\t\t\t\t\t\t\tbreak\n"
+                    "\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t\tif kind == 2 && olen == 4 {\n"
+                    "\t\t\t\t\t\t\t\toff := opt + 2\n"
+                    "\t\t\t\t\t\t\t\toldMSS := uint16(pkt[off])<<8 | uint16(pkt[off+1])\n"
+                    "\t\t\t\t\t\t\t\tif oldMSS > maxMSS {\n"
+                    "\t\t\t\t\t\t\t\t\tif (off-ipHL)%2 == 0 {\n"
+                    "\t\t\t\t\t\t\t\t\t\tpkt[off] = byte(maxMSS >> 8)\n"
+                    "\t\t\t\t\t\t\t\t\t\tpkt[off+1] = byte(maxMSS)\n"
+                    "\t\t\t\t\t\t\t\t\t\tupdCsumWord(oldMSS, maxMSS)\n"
+                    "\t\t\t\t\t\t\t\t\t} else {\n"
+                    "\t\t\t\t\t\t\t\t\t\toldW1 := uint16(pkt[off-1])<<8 | uint16(pkt[off])\n"
+                    "\t\t\t\t\t\t\t\t\t\tnewW1 := uint16(pkt[off-1])<<8 | uint16(byte(maxMSS>>8))\n"
+                    "\t\t\t\t\t\t\t\t\t\tvar nextB byte\n"
+                    "\t\t\t\t\t\t\t\t\t\tif off+2 < totalLen {\n"
+                    "\t\t\t\t\t\t\t\t\t\t\tnextB = pkt[off+2]\n"
+                    "\t\t\t\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t\t\t\t\toldW2 := uint16(pkt[off+1])<<8 | uint16(nextB)\n"
+                    "\t\t\t\t\t\t\t\t\t\tnewW2 := uint16(byte(maxMSS))<<8 | uint16(nextB)\n"
+                    "\t\t\t\t\t\t\t\t\t\tpkt[off] = byte(maxMSS >> 8)\n"
+                    "\t\t\t\t\t\t\t\t\t\tpkt[off+1] = byte(maxMSS)\n"
+                    "\t\t\t\t\t\t\t\t\t\tupdCsumWord(oldW1, newW1)\n"
+                    "\t\t\t\t\t\t\t\t\t\tupdCsumWord(oldW2, newW2)\n"
+                    "\t\t\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t\t\tbreak\n"
+                    "\t\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t\t\topt += olen\n"
+                    "\t\t\t\t\t\t}\n"
+                    "\t\t\t\t\t}\n"
                     "\t\t\t\t}\n"
                     "\t\t\t}\n"
                     "\t\t}\n"
@@ -2986,7 +3028,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                 if mss_anchor in ns_code:
                     ns_code = ns_code.replace(mss_anchor, mss_inject + mss_anchor, 1)
                     ns_changed = True
-                    print(f"  ✔ [WARP/MSSClamp] 已在 {ns_path} 注入 V5.9.54 固定 1280 安全 MTU TCP SYN MSS 钳位 (1240/1220, RFC 1624)")
+                    print(f"  ✔ [WARP/MSSClamp] 已在 {ns_path} 注入 V5.9.58 校验和预检型 TCP SYN MSS 钳位 (min(tun.MTU(),1280), RFC 1624)")
                 else:
                     print(f"  ⚠ [WARP/MSSClamp] 未能在 {ns_path} 匹配 isPri 锚点，跳过")
             if ns_changed:
