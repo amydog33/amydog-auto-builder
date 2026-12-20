@@ -40,8 +40,12 @@ def patch_warp_suite(
         if gvisor_tcp_dir and os.path.exists(gvisor_tcp_dir):
             patched_cwnd = 0
             patched_cc = 0
+            patched_fc = 0
+            patched_west = 0
+            patched_hystart = 0
+            hystart_files = []
             for fname in os.listdir(gvisor_tcp_dir):
-                if not fname.endswith(".go"):
+                if not fname.endswith(".go") or fname.endswith("_test.go"):
                     continue
                 fpath = os.path.join(gvisor_tcp_dir, fname)
                 try:
@@ -52,7 +56,7 @@ def patch_warp_suite(
                     tc_code = f.read()
                 orig_tc = tc_code
 
-                tc_code, n1 = re.subn(r"\bInitialCwnd\s*=\s*\d+\b", "InitialCwnd = 48", tc_code)
+                tc_code, n1 = re.subn(r"\bInitialCwnd\s*=\s*\d+\b", "InitialCwnd = 64", tc_code)
                 patched_cwnd += n1
 
                 # 借鉴 sing-box / gVisor LFN: 扩充默认收发窗口与上限，匹配 236~378ms 高 BDP 链路吞吐
@@ -61,15 +65,45 @@ def patch_warp_suite(
                 tc_code, n_mbuf = re.subn(r"\bMaxBufferSize\s*=\s*4\s*<<\s*20\b", "MaxBufferSize = 32 << 20", tc_code)
                 patched_cc += n_rbuf + n_sbuf + n_mbuf
 
+                # [WG-CUBIC-HYBLA-V5.9.65] 若上游 gVisor 启用 HyStart，避免批处理抖动链路误判拥塞提前退出慢启动
+                if re.search(r"hystart", tc_code, flags=re.I):
+                    hystart_files.append(fname)
+                    tc_code, n_hs = re.subn(
+                        r"(\b[hH]y[sS]tart(?:Enabled|Enable)\s*(?::=|=|:)\s*)true\b",
+                        r"\g<1>false",
+                        tc_code,
+                    )
+                    patched_hystart += n_hs
+
                 if fname == "cubic.go":
                     tc_code, n2 = re.subn(r"(\b[bB]eta\s*[:=]\s*)0\.\d+\b", r"\g<1>0.85", tc_code)
-                    tc_code, n3 = re.subn(r"(\bC\s*[:=]\s*)0\.4\b", r"\g<1>0.50", tc_code)
+                    # Hybla 思路：将 C 从 0.4 提升至 0.80，缩短高延迟节点恢复时间 K
+                    tc_code, n3 = re.subn(r"(\b[cC]\s*[:=]\s*)0\.4\d*\b", r"\g<1>0.80", tc_code)
+                    # 防止抖动丢包触发 fast convergence 过度压低 WMax（默认 (1+beta)/2）
+                    tc_code, n_fc = re.subn(
+                        r"\*\s*\(\s*1(?:\.0)?\s*\+\s*(?:[a-zA-Z_][\w.]*\.)?[bB]eta\s*\)\s*/\s*2(?:\.0)?",
+                        "* 0.96",
+                        tc_code,
+                    )
+                    # 补偿 Beta=0.85 后 RFC 9438 WEst 线性斜率 3*(1-beta)/(1+beta) 减半问题（3.0 -> 7.5 恢复并适度提速爬坡）
+                    tc_code, n_west = re.subn(
+                        r"\b3(?:\.0)?(\s*\*\s*\(\s*1(?:\.0)?\s*-\s*(?:[a-zA-Z_][\w.]*\.)?[bB]eta\s*\)\s*/\s*\(\s*1(?:\.0)?\s*\+\s*(?:[a-zA-Z_][\w.]*\.)?[bB]eta\s*\))",
+                        r"7.5\1",
+                        tc_code,
+                    )
                     patched_cc += n2 + n3
+                    patched_fc += n_fc
+                    patched_west += n_west
 
                 if tc_code != orig_tc:
                     with open(fpath, "w", encoding="utf-8", newline="\n") as f:
                         f.write(tc_code)
-            print(f"  ✔ [WARP/gVisor] InitialCwnd=48 ({patched_cwnd} 处)，Cubic Beta=0.85+C=0.50+8M/6M/32M窗 ({patched_cc} 处)")
+            hs_note = f"HyStart={patched_hystart}处({','.join(hystart_files) or '无'})"
+            print(
+                f"  ✔ [WARP/gVisor-V5.9.65] InitialCwnd=64 ({patched_cwnd}处)，"
+                f"Cubic Beta=0.85+C=0.80+8M/6M/32M窗 ({patched_cc}处)，"
+                f"FastConv=0.96 ({patched_fc}处)，WEst斜率补偿=7.5 ({patched_west}处)，{hs_note}"
+            )
         else:
             print("  ⚠ [WARP/gVisor] 未找到 gVisor 源码目录，跳过 TCP 调优")
 
@@ -751,20 +785,20 @@ def patch_warp_suite(
 \t\t\t} else {
 \t\t\t\t// 1) [V5.9.41] 真实黑洞快救与防流媒体误杀：有下行载荷(>32B)时绝不误杀；首启尚未收到任何载荷前 4包/1.8s 秒救，建流后保持 6/10包 3.4s/4.0s 防误杀
 \t\t\t\trecentRx := !b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) <= 15*time.Second
-\t\t\t\tgapLimit := 3200 * time.Millisecond
-\t\t\t\tstaleLimit := 6000 * time.Millisecond
-\t\t\t\tpktNeed := 6
-\t\t\t\tdurNeed := 3400 * time.Millisecond
+\t\t\t\tgapLimit := 3800 * time.Millisecond
+\t\t\t\tstaleLimit := 7500 * time.Millisecond
+\t\t\t\tpktNeed := 8
+\t\t\t\tdurNeed := 4500 * time.Millisecond
 \t\t\t\tif b.lastPayloadRxAt.IsZero() {
 \t\t\t\t\tgapLimit = 2200 * time.Millisecond
 \t\t\t\t\tstaleLimit = 4000 * time.Millisecond
 \t\t\t\t\tpktNeed = 4
 \t\t\t\t\tdurNeed = 1800 * time.Millisecond
 \t\t\t\t} else if recentRx {
-\t\t\t\t\tgapLimit = 4200 * time.Millisecond
-\t\t\t\t\tstaleLimit = 7000 * time.Millisecond
+\t\t\t\t\tgapLimit = 4500 * time.Millisecond
+\t\t\t\t\tstaleLimit = 8000 * time.Millisecond
 \t\t\t\t\tpktNeed = 10
-\t\t\t\t\tdurNeed = 4000 * time.Millisecond
+\t\t\t\t\tdurNeed = 4800 * time.Millisecond
 \t\t\t\t}
 \t\t\t\tidleGap := !b.lastTxDataAt.IsZero() && now.Sub(b.lastTxDataAt) > gapLimit
 \t\t\t\tif idleGap {
@@ -1947,9 +1981,9 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t// [V5.9.48] 闲置超过 35s 的连接可能已过家用 NAT64/IPv6 UDP 映射保活期，不再视为高概率热口延后影子竞速
 \t\tlinkHealthy := !b.lastRxAt.IsZero() && now.Sub(b.lastRxAt) < 35*time.Second && !b.hsAfterRebind && !fromDataHeal && b.hsStreak <= 1
 \t\thasFinalMask = hasFinalMask || b.hasFinalMask
-\t\t// [WG-DUAL-HS-V5.9.56] [V5.9.60] 首轮冷启动主口保留诱饵防裸 Type1 阻断；Wave2 重试、streak>=2 换口或同口 DATA-HEAL 探活改为纯净 Type1，消除假 QUIC 诱发主口丢包与无谓换口
+\t\t// [WG-DUAL-HS-V5.9.56] [V5.9.63] 重型 I1/I2 双包诱饵仅限新端口/未验证端口/彻底失联>=60s 时使用，避免已连通健康端口短暂停顿(15~35s)后日常重握误发大诱饵丢包触发影子换口
 \t\tuseCleanHS := b.hsWaveRetried || b.hsStreak >= 2 || fromDataHeal
-\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && !useCleanHS && (b.portFresh || b.lastRxAt.IsZero() || (!b.lastPayloadRxAt.IsZero() && now.Sub(b.lastPayloadRxAt) >= 15*time.Second))
+\t\tneedPreDecoy := wgEnableJunk && !hasFinalMask && !useCleanHS && (b.portFresh || b.lastRxAt.IsZero() || b.payloadRxSinceReb == 0 || now.Sub(b.lastRxAt) >= 60*time.Second)
 \t\tb.portFresh = false
 \t\t// 握手启动瞬间清零数据面无回包计时，防止竞速期间误撞
 \t\tb.txUnacked = 0
@@ -3237,9 +3271,9 @@ func (e *wgBPChannelEP) Close() {
                     f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &rackOpt)\n"
                     f"{indent}\tminRTO := tcpip.TCPMinRTOOption(250 * time.Millisecond)\n"
                     f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO)\n"
-                    f"{indent}\trcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{{Min: 65536, Default: 8 * 1024 * 1024, Max: 32 * 1024 * 1024}}\n"
+                    f"{indent}\trcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{{Min: 524288, Default: 8 * 1024 * 1024, Max: 32 * 1024 * 1024}}\n"
                     f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)\n"
-                    f"{indent}\tsndBuf := tcpip.TCPSendBufferSizeRangeOption{{Min: 65536, Default: 6 * 1024 * 1024, Max: 32 * 1024 * 1024}}\n"
+                    f"{indent}\tsndBuf := tcpip.TCPSendBufferSizeRangeOption{{Min: 524288, Default: 6 * 1024 * 1024, Max: 32 * 1024 * 1024}}\n"
                     f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)\n"
                     f"{indent}\tmodOpt := tcpip.TCPModerateReceiveBufferOption(true)\n"
                     f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &modOpt)\n"
@@ -3256,7 +3290,7 @@ func (e *wgBPChannelEP) Close() {
                 )
                 changed_gv = True
                 gv_patched_files += 1
-                print(f"  ✔ [WARP/gVisor-Stack] 已向 {fp} ({stack_var}) 注入 V5.9.61 协议栈高速套件 (Cubic0.85+RACK+SACK+8M/6M/32M窗+8192队列)")
+                print(f"  ✔ [WARP/gVisor-Stack] 已向 {fp} ({stack_var}) 注入 V5.9.64 协议栈高速套件 (Cubic0.85/C0.60+RACK+SACK+512K保底/8M/6M/32M窗+8192队列)")
 
             # [WG-BP-CHAN-V5.9.62] 仅对实际使用 channel.New 的文件在 CreateNIC 参数处挂接有界阻塞背压包装
             if "[WG-BP-CHAN-V5.9.62]" in code:
