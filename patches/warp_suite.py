@@ -44,6 +44,17 @@ def patch_warp_suite(
             patched_west = 0
             patched_hystart = 0
             hystart_files = []
+            hystart_syms = set()
+            west_syms = set()
+            hystart_fn_re = re.compile(
+                r"func\s*(?:\([^)]+\)\s*)?[a-zA-Z_]*[hH]y[sS]tart[a-zA-Z0-9_]*\s*\([^)]*\)\s*(?:(bool)\s*)?\{"
+            )
+
+            def _bypass_hystart_fn(m):
+                ret_type = (m.group(1) or "").strip()
+                ret_stmt = "return false" if ret_type == "bool" else "return"
+                return m.group(0) + f"\n\tif true {{\n\t\t{ret_stmt} // [WG-CUBIC-HYBLA-V5.9.66]\n\t}}"
+
             for fname in os.listdir(gvisor_tcp_dir):
                 if not fname.endswith(".go") or fname.endswith("_test.go"):
                     continue
@@ -65,15 +76,20 @@ def patch_warp_suite(
                 tc_code, n_mbuf = re.subn(r"\bMaxBufferSize\s*=\s*4\s*<<\s*20\b", "MaxBufferSize = 32 << 20", tc_code)
                 patched_cc += n_rbuf + n_sbuf + n_mbuf
 
-                # [WG-CUBIC-HYBLA-V5.9.65] 若上游 gVisor 启用 HyStart，避免批处理抖动链路误判拥塞提前退出慢启动
+                # [WG-CUBIC-HYBLA-V5.9.66] 若上游 gVisor 启用 HyStart，避免批处理抖动链路误判拥塞提前退出慢启动
                 if re.search(r"hystart", tc_code, flags=re.I):
                     hystart_files.append(fname)
+                    if fname in ("cubic.go", "snd.go"):
+                        hystart_syms.update(re.findall(r"\b[a-zA-Z_]*[hH]y[sS]tart[a-zA-Z0-9_]*\b", tc_code))
                     tc_code, n_hs = re.subn(
                         r"(\b[hH]y[sS]tart(?:Enabled|Enable)\s*(?::=|=|:)\s*)true\b",
                         r"\g<1>false",
                         tc_code,
                     )
                     patched_hystart += n_hs
+                    if fname in ("cubic.go", "snd.go") and "[WG-CUBIC-HYBLA-V5.9.66]" not in tc_code:
+                        tc_code, n_hs_fn = hystart_fn_re.subn(_bypass_hystart_fn, tc_code)
+                        patched_hystart += n_hs_fn
 
                 if fname == "cubic.go":
                     tc_code, n2 = re.subn(r"(\b[bB]eta\s*[:=]\s*)0\.\d+\b", r"\g<1>0.85", tc_code)
@@ -87,10 +103,12 @@ def patch_warp_suite(
                     )
                     # 补偿 Beta=0.85 后 RFC 9438 WEst 线性斜率 3*(1-beta)/(1+beta) 减半问题（3.0 -> 7.5 恢复并适度提速爬坡）
                     tc_code, n_west = re.subn(
-                        r"\b3(?:\.0)?(\s*\*\s*\(\s*1(?:\.0)?\s*-\s*(?:[a-zA-Z_][\w.]*\.)?[bB]eta\s*\)\s*/\s*\(\s*1(?:\.0)?\s*\+\s*(?:[a-zA-Z_][\w.]*\.)?[bB]eta\s*\))",
+                        r"\b3(?:\.0)?(\s*\*\s*\(\s*1(?:\.0)?\s*-\s*(?:[a-zA-Z_][\w.]*\.)?[bB]eta\s*\)\s*\)?\s*/\s*\(\s*1(?:\.0)?\s*\+\s*(?:[a-zA-Z_][\w.]*\.)?[bB]eta\s*\))",
                         r"7.5\1",
                         tc_code,
                     )
+                    if n_west == 0:
+                        west_syms.update(re.findall(r"\b(?:WEst|wEst|[a-zA-Z_]*[rR]eno[a-zA-Z0-9_]*)\b", tc_code))
                     patched_cc += n2 + n3
                     patched_fc += n_fc
                     patched_west += n_west
@@ -98,11 +116,13 @@ def patch_warp_suite(
                 if tc_code != orig_tc:
                     with open(fpath, "w", encoding="utf-8", newline="\n") as f:
                         f.write(tc_code)
-            hs_note = f"HyStart={patched_hystart}处({','.join(hystart_files) or '无'})"
+            hs_syms_str = f"[{','.join(sorted(hystart_syms)[:6])}]" if hystart_syms else ""
+            west_syms_str = f"[{','.join(sorted(west_syms)[:6])}]" if patched_west == 0 and west_syms else ""
+            hs_note = f"HyStart={patched_hystart}处({','.join(sorted(hystart_files)) or '无'}{hs_syms_str})"
             print(
-                f"  ✔ [WARP/gVisor-V5.9.65] InitialCwnd=64 ({patched_cwnd}处)，"
+                f"  ✔ [WARP/gVisor-V5.9.66] InitialCwnd=64 ({patched_cwnd}处)，"
                 f"Cubic Beta=0.85+C=0.80+8M/6M/32M窗 ({patched_cc}处)，"
-                f"FastConv=0.96 ({patched_fc}处)，WEst斜率补偿=7.5 ({patched_west}处)，{hs_note}"
+                f"FastConv=0.96 ({patched_fc}处)，WEst斜率补偿=7.5 ({patched_west}处{west_syms_str})，{hs_note}"
             )
         else:
             print("  ⚠ [WARP/gVisor] 未找到 gVisor 源码目录，跳过 TCP 调优")
