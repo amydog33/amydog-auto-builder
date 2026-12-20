@@ -450,7 +450,11 @@ def patch_warp_suite(
 \t\t\t\tbatchN = 1
 \t\t\t\tsizes[0] = n0
 \t\t\t\tif isUDP {
-\t\t\t\t\teps[0] = b.getCachedRxEndpointAP(aps[0])
+\t\t\t\t\tep0 := b.getCachedRxEndpointAP(aps[0])
+\t\t\t\t\tif ep0 == nil {
+\t\t\t\t\t\tcontinue
+\t\t\t\t\t}
+\t\t\t\t\teps[0] = ep0
 \t\t\t\t\tif len(bufs) > 1 {
 \t\t\t\t\t\tdrained := wgDrainUDPBatch(uc, bufs, sizes, aps, 1)
 \t\t\t\t\t\tvalidN := 1
@@ -474,7 +478,11 @@ def patch_warp_suite(
 \t\t\t\t\t\tbatchN = validN
 \t\t\t\t\t}
 \t\t\t\t} else {
-\t\t\t\t\teps[0] = b.getCachedRxEndpoint(addr0)
+\t\t\t\t\tep0 := b.getCachedRxEndpoint(addr0)
+\t\t\t\t\tif ep0 == nil {
+\t\t\t\t\t\tcontinue
+\t\t\t\t\t}
+\t\t\t\t\teps[0] = ep0
 \t\t\t\t}
 
 \t\t\t\tref := b.connRef.Load()
@@ -904,6 +912,15 @@ def patch_warp_suite(
                     tx_anchor,
                     "\tdstUDP := b.getCachedUDPAddr(ep)\n"
                     "\tif !isHandshake && isData && payloadPkts == len(bufs) && len(bufs) > 1 {\n"
+                    "\t\t// [WG-RESERVED-BATCH-FIX-V5.9.55] 批发送快路径必须写入 WARP 3字节 reserved client_id，否则远端静默丢弃全部多包批次\n"
+                    "\t\tfor i := range bufs {\n"
+                    "\t\t\tif len(bufs[i]) > 3 {\n"
+                    "\t\t\t\tbufs[i][1] = 0\n"
+                    "\t\t\t\tbufs[i][2] = 0\n"
+                    "\t\t\t\tbufs[i][3] = 0\n"
+                    "\t\t\t\tcopy(bufs[i][1:4], b.reserved[:])\n"
+                    "\t\t\t}\n"
+                    "\t\t}\n"
                     "\t\treturn b.sendWGPacketBatch(c, bufs, dstUDP)\n"
                     "\t}\n"
                     "\tfor i := range bufs {\n",
@@ -2947,7 +2964,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     "\t\t\t\t\t\t\t\toldW1 := uint16(pkt[off-1])<<8 | uint16(pkt[off])\n"
                     "\t\t\t\t\t\t\t\tnewW1 := uint16(pkt[off-1])<<8 | uint16(byte(maxMSS>>8))\n"
                     "\t\t\t\t\t\t\t\tvar nextB byte\n"
-                    "\t\t\t\t\t\t\t\tif off+2 < optEnd {\n"
+                    "\t\t\t\t\t\t\t\tif off+2 < len(pkt) {\n"
                     "\t\t\t\t\t\t\t\t\tnextB = pkt[off+2]\n"
                     "\t\t\t\t\t\t\t\t}\n"
                     "\t\t\t\t\t\t\t\toldW2 := uint16(pkt[off+1])<<8 | uint16(nextB)\n"

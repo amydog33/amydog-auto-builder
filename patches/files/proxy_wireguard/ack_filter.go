@@ -146,6 +146,19 @@ func wgCompactRedundantTCPACKs(bufs [][]byte, sizes []int, offset, n int) int {
 		}
 		if dst != i {
 			sz := sizes[i]
+			if sz < 0 || offset+sz > len(bufs[i]) || offset+sz > len(bufs[dst]) {
+				return n
+			}
+		}
+		dst++
+	}
+	dst = 0
+	for i := 0; i < n; i++ {
+		if drop[i] {
+			continue
+		}
+		if dst != i {
+			sz := sizes[i]
 			copy(bufs[dst][offset:offset+sz], bufs[i][offset:offset+sz])
 			sizes[dst] = sz
 		}

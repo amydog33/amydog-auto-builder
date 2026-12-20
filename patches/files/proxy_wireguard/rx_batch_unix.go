@@ -32,7 +32,7 @@ func wgDrainUDPBatch(uc *net.UDPConn, bufs [][]byte, sizes []int, aps []netip.Ad
 			case *syscall.SockaddrInet4:
 				ap = netip.AddrPortFrom(netip.AddrFrom4(s.Addr), uint16(s.Port))
 			case *syscall.SockaddrInet6:
-				ap = netip.AddrPortFrom(netip.AddrFrom16(s.Addr), uint16(s.Port))
+				ap = netip.AddrPortFrom(netip.AddrFrom16(s.Addr).Unmap(), uint16(s.Port))
 			}
 			if nr <= 0 || !ap.IsValid() {
 				break
