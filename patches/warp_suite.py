@@ -3179,9 +3179,8 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
             subprocess.run(["go", "mod", "tidy"], check=True)
             print("  ✔ [WARP/FastHeal] 已在 go.mod 写入本地 wireguard-go replace 映射并同步依赖")
 
-    # 8.6 WireGuard 专用 gVisor 协议栈高速调优 ([WG-GVISOR-SPEED-V4.2])
-    #     修复 WireGuard 内层 gVisor 默认跑 Reno + 小窗口瓶颈：
-    #     强制切 Cubic(beta=0.90) + 开 SACK/RACK + 关 Nagle + MinRTO=250ms + 4MB/8MB 接收窗 + 自动调窗
+    # 8.6 WireGuard 专用 gVisor 协议栈高速调优 ([WG-GVISOR-SPEED-V5.9.68])
+    #     保留 Cubic/SACK/大窗口快路径；关闭该专用栈的 RACK/TLP，避免批处理乱序被误判为丢包。
     if enable_gvisor:
         gv_targets = []
         for base_dir in ("proxy/wireguard", os.path.join("_wg_patched", "tun", "netstack")):
@@ -3295,9 +3294,23 @@ func (e *wgBPChannelEP) Close() {
                 continue
 
             changed_gv = False
-            if "[WG-GVISOR-SPEED-V4.2]" in code:
+            if "[WG-GVISOR-RACK-OFF-V5.9.68]" in code:
                 gv_patched_files += 1
-                print(f"  ✔ [WARP/gVisor-Stack] {fp} 已包含 V4.2 协议栈调优 (幂等跳过)")
+                print(f"  ✔ [WARP/gVisor-Stack] {fp} 已包含 V5.9.68 no-RACK/TLP 调优 (幂等跳过)")
+            elif "[WG-GVISOR-SPEED-V4.2]" in code:
+                # 旧版本已注入时只替换唯一恢复选项，不重建整段代码，避免覆盖用户/上游后续调整。
+                old_recovery = "rackOpt := tcpip.TCPRecovery(tcpip.TCPRACKLossDetection)"
+                if code.count(old_recovery) != 1 or code.count("&rackOpt") != 1:
+                    raise RuntimeError(f"❌ [WARP/gVisor-Stack] {fp} 未找到唯一的旧 RACK/TLP 锚点，拒绝盲改")
+                code = code.replace(
+                    old_recovery,
+                    "recoveryOpt := tcpip.TCPRecovery(0) // [WG-GVISOR-RACK-OFF-V5.9.68] 借鉴 Xray-core PR #5600：高负载/批处理乱序下关闭 RACK/TLP，避免错误恢复触发连接卡顿",
+                    1,
+                ).replace("&rackOpt", "&recoveryOpt", 1)
+                code = code.replace("[WG-GVISOR-SPEED-V4.2]", "[WG-GVISOR-SPEED-V5.9.68]", 1)
+                changed_gv = True
+                gv_patched_files += 1
+                print(f"  ✔ [WARP/gVisor-Stack] {fp} 已从 V4.2 原地升级至 V5.9.68 no-RACK/TLP")
             else:
                 m_nic = createnic_re.search(code)
                 if not m_nic:
@@ -3331,15 +3344,15 @@ func (e *wgBPChannelEP) Close() {
                     continue
 
                 inject_block = (
-                    f"{indent}{{ // [WG-GVISOR-SPEED-V4.2]\n"
+                    f"{indent}{{ // [WG-GVISOR-SPEED-V5.9.68]\n"
                     f"{indent}\tsackOpt := tcpip.TCPSACKEnabled(true)\n"
                     f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &sackOpt)\n"
                     f"{indent}\tdelayOpt := tcpip.TCPDelayEnabled(false)\n"
                     f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &delayOpt)\n"
                     f"{indent}\tccOpt := tcpip.CongestionControlOption(\"cubic\")\n"
                     f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &ccOpt)\n"
-                    f"{indent}\trackOpt := tcpip.TCPRecovery(tcpip.TCPRACKLossDetection)\n"
-                    f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &rackOpt)\n"
+                    f"{indent}\trecoveryOpt := tcpip.TCPRecovery(0) // [WG-GVISOR-RACK-OFF-V5.9.68] 借鉴 Xray-core PR #5600：高负载/批处理乱序下关闭 RACK/TLP，避免错误恢复触发连接卡顿\n"
+                    f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &recoveryOpt)\n"
                     f"{indent}\tminRTO := tcpip.TCPMinRTOOption(250 * time.Millisecond)\n"
                     f"{indent}\t_ = {stack_var}.SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO)\n"
                     f"{indent}\trcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{{Min: 524288, Default: 8 * 1024 * 1024, Max: 32 * 1024 * 1024}}\n"
@@ -3361,7 +3374,7 @@ func (e *wgBPChannelEP) Close() {
                 )
                 changed_gv = True
                 gv_patched_files += 1
-                print(f"  ✔ [WARP/gVisor-Stack] 已向 {fp} ({stack_var}) 注入 V5.9.64 协议栈高速套件 (Cubic0.85/C0.60+RACK+SACK+512K保底/8M/6M/32M窗+8192队列)")
+                print(f"  ✔ [WARP/gVisor-Stack] 已向 {fp} ({stack_var}) 注入 V5.9.68 协议栈高速套件 (Cubic+SACK+no-RACK/TLP+512K保底/8M/6M/32M窗+8192队列)")
 
             # [WG-BP-CHAN-V5.9.62] 仅对实际使用 channel.New 的文件在 CreateNIC 参数处挂接有界阻塞背压包装
             if "[WG-BP-CHAN-V5.9.62]" in code:
