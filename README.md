@@ -14,7 +14,7 @@
 - patches/files/wg_device/fast_rekey.go：WireGuard 快速重握（>=1.5s精确触发返回值对齐）、下行认证丢包率统计
 - patches/files/proxy_wireguard/：WireGuard 独立组件（rx_batch_windows.go/unix.go 跨平台下行UDP无阻塞批量排空、tx_batch_linux.go/other.go 穿透统计包装层双栈安全64包sendmmsg批发送(精确补记WriteCounter)、ack_filter.go 窗口跃迁安全CAKE式纯TCP ACK去重、tcp_batch_conn.go 批读合并写单测组件（netstack已停用）、cps_decoy.go CPS/QUIC长短包诱饵与紧凑ACK混流伪装、ewma_health.go 健康度、route_watch_*.go Windows切网监听、zz_warp_v5914_test.go 单测）
 - patches/tcp_lightweight.py + patches/files/proxy_tun/zz_warp_speed_test.go：内置轻量 TCP 栈高BDP激进调优(4MB/8MB窗+48MSS起步+类CUBIC 0.75x柔和退避/4倍追窗/RTO保底4MSS+500ms初始SYN RTO+SACK精准判损杜绝WAN单包乱序误降窗)、漫游唤醒卡死连接
-- patches/dns_and_sockopt.py：外层 UDP DNS 补发、DNS 多规则按名称/出站/IPOption 同服务器去重（预分配结构化 set，避免热路径格式化、扩容与键碰撞）、Singleflight DoChan 隔离与正向乐观缓存刷新、DNS 防投毒防泄漏、多 IP 默认 Happy Eyeballs 竞速、WireGuard TCP 域名透传、PacketCounterConnection 穿透解包与批流量补记、全平台 7MB UDP 缓冲
+- patches/dns_and_sockopt.py：外层 UDP DNS 补发、DNS 多规则按名称/出站/IPOption 同服务器去重（预分配结构化 set，避免热路径格式化、扩容与键碰撞；含排序回归测试和微基准）、Singleflight DoChan 隔离与正向乐观缓存刷新、DNS 防投毒防泄漏、多 IP 默认 Happy Eyeballs 竞速、WireGuard TCP 域名透传、PacketCounterConnection 穿透解包与批流量补记、全平台 7MB UDP 缓冲
 - patches/vpngate.py + patches/files/proxy_socks/vpngate_sstp.go：VPNGate 的 MS-SSTP、SoftEther SSL / SSL-UDP 加速
 - patches/files/proxy_socks/vpngate_openvpn.go：VPNGate 的 OpenVPN TCP/UDP 引擎
 - patches/core_tls.py + patches/files/transport_tls/record_fragment.go：Go TLS/x509 证书放行、SNI 分片(TCP_NODELAY防粘包)、VLESS 80 无TLS、gRPC 大窗口、WebSocket 64KB大缓冲、Hysteria2 BBR 修复(PR #7632/#7679)与链式 1200B MTU/禁PMTUD/15s保活、UDP 入站 64KB 会话缓冲(PR #7676)、UDP 10091 HUD
