@@ -1,113 +1,16 @@
-name: Build Windows Xray Profiles
+name: Build Windows Xray Profiles (staging disabled)
 
+# Deprecated staging branch. It must never publish to the shared Release.
 on:
-  push:
-    branches: [main, windows-tcp-profiles-v5968]
-    paths: ['patch.py', 'patches/**', '.github/workflows/build.yml']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - profile: stable
-            label: Windows-Stable
-          - profile: high-throughput
-            label: Windows-HighThroughput
-          - profile: weak-network
-            label: Windows-WeakNetwork
-    env:
-      GOTOOLCHAIN: local
-      PYTHONUTF8: '1'
-      XRAY_BUILD_PROFILE: ${{ matrix.profile }}
+  deprecated:
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          path: helper
-      - uses: actions/checkout@v4
-        with:
-          repository: XTLS/Xray-core
-          ref: v26.11.9
-          path: xray
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: xray/go.mod
-          cache: false
-      - name: Apply profile patches
-        working-directory: xray
-        shell: pwsh
+      - name: Explain the supported build entry points
         run: |
-          python ..\helper\patch.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Prepare DNS test assets
-        working-directory: xray
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'xray-windows-profile-build' }
-          $assetSha = (Invoke-RestMethod -Headers $headers -Uri 'https://api.github.com/repos/XTLS/Xray-rules-dat/commits/release').sha
-          $base = "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/$assetSha"
-          New-Item -ItemType Directory -Force resources | Out-Null
-          Invoke-WebRequest "$base/geoip/geoip-lite.dat" -OutFile resources/geoip.dat
-          Invoke-WebRequest "$base/geosite/geosite.dat" -OutFile resources/geosite.dat
-      - name: Test packages
-        working-directory: xray
-        shell: pwsh
-        run: |
-          go test -count=1 -timeout 5m ./proxy/tun ./proxy/wireguard
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -count=1 -timeout 5m -skip '^(TestDOHNameServer|TestQUICNameServer|TestTCPLocalNameServer|TestLocalNameServer)($|With)' ./app/dns
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and package Windows core
-        working-directory: xray
-        shell: pwsh
-        run: |
-          $env:CGO_ENABLED = '0'
-          $env:GOOS = 'windows'
-          $env:GOARCH = 'amd64'
-          go build -o xray.exe -trimpath '-ldflags=-s -w -buildid=' ./main
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $version = (& .\xray.exe version) -join [Environment]::NewLine
-          $expected = "Custom-V5.9.68-${{ matrix.label }}"
-          if ($version -notmatch [regex]::Escape($expected)) { throw "Missing version label: $expected" }
-          $archive = "xray-windows-amd64-v26.11.9-V5.9.68-${{ matrix.profile }}.zip"
-          Compress-Archive -Path .\xray.exe -DestinationPath "..\$archive" -Force
-          $hash = (Get-FileHash -Algorithm SHA256 "..\$archive").Hash.ToLowerInvariant()
-          [IO.File]::WriteAllText("..\$($archive).sha256", "$hash  $archive" + [Environment]::NewLine)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-${{ matrix.profile }}
-          path: |
-            xray-windows-amd64-v26.11.9-V5.9.68-${{ matrix.profile }}.zip
-            xray-windows-amd64-v26.11.9-V5.9.68-${{ matrix.profile }}.zip.sha256
-          if-no-files-found: error
-
-  release:
-    needs: build
-    runs-on: windows-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: windows-*
-          path: dist
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v26.11.9-v5.9.68
-          name: Xray-core v26.11.9 - V5.9.68 Windows Profiles
-          body: |
-            固定 XTLS/Xray-core v26.11.9 和补丁 V5.9.68。包含从独立干净源码构建的 Windows amd64 stable、high-throughput、weak-network 三版。profile 写入核心版本输出及资产名，每个 ZIP 附 SHA-256。
-          files: |
-            dist/*.zip
-            dist/*.sha256
-          fail_on_unmatched_files: true
-          overwrite_files: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          echo "This staging builder is disabled. Use the three dedicated profile branches."
