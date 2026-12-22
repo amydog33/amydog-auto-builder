@@ -4,7 +4,67 @@ import re
 from .common import install_go_file, write_text_transaction
 
 
-def patch_xray_lightweight_tcp_v581():
+TCP_PROFILES = {
+    # This profile preserves the shipped V5.9.68 TCP policy.
+    "stable": {
+        "window": "4 << 20",
+        "large_window": "8 << 20",
+        "shift": 7,
+        "held": 4096,
+        "initial_cwnd_mss": 48,
+        "ack_every_mss": 2,
+        "give_up_minutes": 2,
+        "syn_rto_ticks": 5,
+        "growth_factor": 4,
+        "growth_ack_divisor": 8,
+        "soft_loss_num": 3,
+        "soft_loss_den": 4,
+        "soft_loss_floor_mss": 8,
+        "rto_floor_mss": 4,
+    },
+    # More buffering and a larger startup flight are opt-in and intentionally experimental.
+    "high-throughput": {
+        "window": "8 << 20",
+        "large_window": "16 << 20",
+        "shift": 8,
+        "held": 8192,
+        "initial_cwnd_mss": 64,
+        "ack_every_mss": 8,
+        "give_up_minutes": 2,
+        "syn_rto_ticks": 5,
+        "growth_factor": 6,
+        "growth_ack_divisor": 4,
+        "soft_loss_num": 7,
+        "soft_loss_den": 8,
+        "soft_loss_floor_mss": 8,
+        "rto_floor_mss": 4,
+    },
+    # Keep RFC-like loss backoff and a longer outage tolerance; retain SACK reorder filtering.
+    "weak-network": {
+        "window": "4 << 20",
+        "large_window": "8 << 20",
+        "shift": 7,
+        "held": 4096,
+        "initial_cwnd_mss": 10,
+        "ack_every_mss": 2,
+        "give_up_minutes": 4,
+        "syn_rto_ticks": 10,
+        "growth_factor": None,
+        "growth_ack_divisor": None,
+        "soft_loss_num": None,
+        "soft_loss_den": 1,
+        "soft_loss_floor_mss": 2,
+        "rto_floor_mss": None,
+    },
+}
+
+
+def patch_xray_lightweight_tcp_v581(profile="stable"):
+    if profile not in TCP_PROFILES:
+        raise ValueError(f"Unsupported TCP build profile: {profile!r}")
+    settings = TCP_PROFILES[profile]
+    profile_marker = f"// [XRAY-BUILD-PROFILE:{profile}]"
+
     tcplw_path = os.path.join("proxy", "tun", "tcp_lightweight.go")
     if not os.path.exists(tcplw_path):
         for root, _, files in os.walk("."):
@@ -21,36 +81,97 @@ def patch_xray_lightweight_tcp_v581():
     stack_path = os.path.join(os.path.dirname(tcplw_path), "stack.go")
     with open(stack_path, "r", encoding="utf-8") as f:
         st_code = f.read()
+    existing_profiles = re.findall(r"// \[XRAY-BUILD-PROFILE:([^\]]+)\]", code)
+    if existing_profiles and existing_profiles != [profile]:
+        raise RuntimeError(
+            f"{tcplw_path} was already built as {existing_profiles[0]!r}; "
+            f"use a clean v26.11.9 source tree for {profile!r}"
+        )
     already_patched = "[XRAY-TCPLW-V5.9.38]" in code
     if not already_patched and "[XRAY-TCPLW-V" in code:
         raise RuntimeError(f"{tcplw_path} 包含旧版 TCP 补丁，请使用干净的上游源码重建")
 
+    growth_original = (
+        "\t\t\t} else if !c.recovering {\n"
+        "\t\t\t\t// a segment more for every cwnd that arrives\n"
+        "\t\t\t\tc.cwnd = min(c.cwnd+max(uint32(uint64(c.mss)*uint64(acked)/uint64(c.cwnd)), 1), uint32(c.window))\n"
+        "\t\t\t}"
+    )
+    if settings["growth_factor"] is None:
+        growth_replacement = growth_original
+    else:
+        growth_replacement = (
+            "\t\t\t} else if !c.recovering {\n"
+            "\t\t\t\t// a segment more for every cwnd that arrives\n"
+            "\t\t\t\tgrow := max(uint32(uint64(c.mss)*uint64(acked)/uint64(c.cwnd)), 1)\n"
+            "\t\t\t\tif c.stack.stamps {\n"
+            f"\t\t\t\t\t// [WARP-SPEED-PROFILE] {profile} window growth.\n"
+            "\t\t\t\t\tgrow = min(acked, max(grow*warpRemoteGrowthFactor, acked/warpRemoteGrowthAckDivisor))\n"
+            "\t\t\t\t}\n"
+            "\t\t\t\tc.cwnd = min(c.cwnd+grow, uint32(c.window))\n"
+            "\t\t\t}"
+        )
+
+    soft_loss_original = "\tc.ssthresh = max(min(c.cwnd, c.sndNxt-c.sndUna)/2, 2*uint32(c.mss))"
+    if settings["soft_loss_num"] is None:
+        soft_loss_replacement = soft_loss_original
+    else:
+        soft_loss_replacement = (
+            soft_loss_original + "\n"
+            "\tif c.stack.stamps {\n"
+            f"\t\t// [WARP-SPEED-PROFILE] {profile} loss backoff.\n"
+            "\t\tc.ssthresh = max(c.cwnd*warpRemoteSoftLossNumerator/warpRemoteSoftLossDenominator, warpRemoteSoftLossFloorMSS*uint32(c.mss))\n"
+            "\t}"
+        )
+
+    rto_original = (
+        "\t\t\t\tssthresh, recovering := c.ssthresh, c.recovering\n"
+        "\t\t\t\tc.congested()\n"
+        "\t\t\t\tif recovering {\n"
+        "\t\t\t\t\tc.ssthresh = ssthresh\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\tc.cwnd, c.lost = uint32(c.mss), c.sndNxt"
+    )
+    rto_replacement = rto_original
+    if settings["rto_floor_mss"] is not None:
+        rto_replacement = (
+            "\t\t\t\tssthresh, recovering := c.ssthresh, c.recovering\n"
+            "\t\t\t\tprevCwnd := c.cwnd\n"
+            "\t\t\t\tc.congested()\n"
+            "\t\t\t\tif recovering {\n"
+            "\t\t\t\t\tc.ssthresh = ssthresh\n"
+            "\t\t\t\t}\n"
+            "\t\t\t\tc.cwnd, c.lost = uint32(c.mss), c.sndNxt\n"
+            "\t\t\t\tif c.stack.stamps {\n"
+            f"\t\t\t\t\t// [WARP-SPEED-PROFILE] {profile} retransmission timeout floor.\n"
+            "\t\t\t\t\tc.cwnd = min(c.ssthresh, max(warpRemoteRTOFloorMSS*uint32(c.mss), prevCwnd/4))\n"
+            "\t\t\t\t}"
+        )
+
     replacements = [
-        # 远端高 BDP 隧道激进加速：4MB/8MB 窗口 + 48*MSS 起步 + 类 CUBIC 0.75x 柔和退避与加速追窗，本地 TUN 保持上游行为。
-        ("\ttcpWindow = 256 << 10", "\ttcpWindow = 4 << 20 // [XRAY-TCPLW-V5.9.38] 256KB -> 4MB"),
-        ("\ttcpLargeWindow = 1 << 20", "\ttcpLargeWindow = 8 << 20 // [XRAY-TCPLW-V5.9.38] 1MB -> 8MB"),
-        ("\ttcpWindowShift = 5", "\ttcpWindowShift = 7 // [XRAY-TCPLW-V5.9.38] 5 -> 7 (max 8MB)"),
-        ("\ttcpHeld = 1024", "\ttcpHeld = 4096 // [XRAY-TCPLW-V5.9.0] 1024 -> 4096"),
+        # Profile-specific remote TCP policy; local TUN connections keep upstream behavior.
+        ("\ttcpWindow = 256 << 10", f"\ttcpWindow = {settings['window']} // [XRAY-TCPLW-V5.9.38] profile={profile}"),
+        ("\ttcpLargeWindow = 1 << 20", f"\ttcpLargeWindow = {settings['large_window']} // [XRAY-TCPLW-V5.9.38] profile={profile}"),
+        ("\ttcpWindowShift = 5", f"\ttcpWindowShift = {settings['shift']} // [XRAY-TCPLW-V5.9.38] profile={profile}"),
+        ("\ttcpHeld = 1024", f"\ttcpHeld = {settings['held']} // [XRAY-TCPLW-V5.9.0] profile={profile}"),
         (
             "\tc.cwnd = tcpStart * uint32(c.mss)",
             "\tc.cwnd = tcpStart * uint32(c.mss)\n"
             "\tif c.stack.stamps {\n"
-            "\t\t// [WARP-SPEED-V5.9.34] Remote 高 BDP 隧道 48*MSS(~60KB) 高速起步，仍受本地/对端窗口限制。\n"
-            "\t\tc.cwnd = min(uint32(c.window), 48*uint32(c.mss))\n"
+            f"\t\t// [WARP-SPEED-V5.9.34] Remote profile={profile} startup flight, capped by the peer window.\n"
+            "\t\tc.cwnd = min(uint32(c.window), warpRemoteInitialCwndMSS*uint32(c.mss))\n"
             "\t}",
         ),
         (
             "\tif fin || now || c.rcvNxt-c.rcvAcked >= uint32(c.window/4) {",
             "\tackThresh := uint32(c.window / 4)\n"
             "\tif c.stack.stamps {\n"
-            "\t\t// [WARP-SPEED-V5.9.12] 远端隧道每两个满段确认，避免把接收缓存大小当作 WAN ACK 阈值。\n"
-            "\t\tackThresh = min(ackThresh, 2*uint32(c.mss))\n"
+            f"\t\t// [WARP-SPEED-V5.9.12] Remote profile={profile} ACK threshold.\n"
+            "\t\tackThresh = min(ackThresh, warpRemoteAckEveryMSS*uint32(c.mss))\n"
             "\t}\n"
             "\tif fin || now || c.rcvNxt-c.rcvAcked >= ackThresh {",
         ),
-        # 2) 恢复长连接容忍上限至 120s (保留上游 PR #7156 60s 断网无损续传能力，SYN 建连仍保持快速失败)
-        ("\ttcpGiveUpTicks    = 4 * tcpMinuteTicks", "\ttcpGiveUpTicks    = 2 * tcpMinuteTicks // [XRAY-TCPLW-V5.9.0] 240s -> 120s (preserve 60s outage survival)"),
-        # 记录最近收包时间，供已有漫游恢复逻辑判断活跃下载。
+        ("\ttcpGiveUpTicks    = 4 * tcpMinuteTicks", f"\ttcpGiveUpTicks    = {settings['give_up_minutes']} * tcpMinuteTicks // [XRAY-TCPLW-PROFILE] {profile}"),
         (
             "\tlostTicks int\n\tlingered  bool\n}",
             "\tlostTicks int\n"
@@ -64,25 +185,11 @@ def patch_xray_lightweight_tcp_v581():
             "\t\tretransmitTicks: tcpRetransmitTicks,\n"
             "\t}\n"
             "\tif s.stamps {\n"
-            "\t\t// [XRAY-TCPLW-V5.9.34] 远端高延迟隧道初始 SYN RTO 设为 500ms，兼顾 >350ms 链路不误重传与丢包快恢复\n"
-            "\t\tc.retransmitTicks = 5\n"
+            f"\t\t// [XRAY-TCPLW-PROFILE] Remote profile={profile} initial SYN RTO.\n"
+            "\t\tc.retransmitTicks = warpRemoteSYNRTOTicks\n"
             "\t}",
         ),
-        (
-            "\t\t\t} else if !c.recovering {\n"
-            "\t\t\t\t// a segment more for every cwnd that arrives\n"
-            "\t\t\t\tc.cwnd = min(c.cwnd+max(uint32(uint64(c.mss)*uint64(acked)/uint64(c.cwnd)), 1), uint32(c.window))\n"
-            "\t\t\t}",
-            "\t\t\t} else if !c.recovering {\n"
-            "\t\t\t\t// a segment more for every cwnd that arrives\n"
-            "\t\t\t\tgrow := max(uint32(uint64(c.mss)*uint64(acked)/uint64(c.cwnd)), 1)\n"
-            "\t\t\t\tif c.stack.stamps {\n"
-            "\t\t\t\t\t// [WARP-SPEED-V5.9.34] 高 BDP 隧道类 CUBIC 加速追窗 (4x MSS/RTT + 1/8 acked)，摆脱长延迟慢爬\n"
-            "\t\t\t\t\tgrow = min(acked, max(grow*4, acked/8))\n"
-            "\t\t\t\t}\n"
-            "\t\t\t\tc.cwnd = min(c.cwnd+grow, uint32(c.window))\n"
-            "\t\t\t}",
-        ),
+        (growth_original, growth_replacement),
         (
             "\tif !c.recovering && c.sndUna != c.sndNxt && (len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3) {",
             "\tlossSignal := len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3\n"
@@ -100,34 +207,8 @@ def patch_xray_lightweight_tcp_v581():
             "\t}\n"
             "\tif !c.recovering && c.sndUna != c.sndNxt && lossSignal {",
         ),
-        (
-            "\tc.ssthresh = max(min(c.cwnd, c.sndNxt-c.sndUna)/2, 2*uint32(c.mss))",
-            "\tc.ssthresh = max(min(c.cwnd, c.sndNxt-c.sndUna)/2, 2*uint32(c.mss))\n"
-            "\tif c.stack.stamps {\n"
-            "\t\t// [WARP-SPEED-V5.9.34] 远端隧道类 CUBIC 0.75x 柔和退避，避免单次丢包腰斩吞吐\n"
-            "\t\tc.ssthresh = max(c.cwnd*3/4, 8*uint32(c.mss))\n"
-            "\t}",
-        ),
-        (
-            "\t\t\t\tssthresh, recovering := c.ssthresh, c.recovering\n"
-            "\t\t\t\tc.congested()\n"
-            "\t\t\t\tif recovering {\n"
-            "\t\t\t\t\tc.ssthresh = ssthresh\n"
-            "\t\t\t\t}\n"
-            "\t\t\t\tc.cwnd, c.lost = uint32(c.mss), c.sndNxt",
-            "\t\t\t\tssthresh, recovering := c.ssthresh, c.recovering\n"
-            "\t\t\t\tprevCwnd := c.cwnd\n"
-            "\t\t\t\tc.congested()\n"
-            "\t\t\t\tif recovering {\n"
-            "\t\t\t\t\tc.ssthresh = ssthresh\n"
-            "\t\t\t\t}\n"
-            "\t\t\t\tc.cwnd, c.lost = uint32(c.mss), c.sndNxt\n"
-            "\t\t\t\tif c.stack.stamps {\n"
-            "\t\t\t\t\t// [WARP-SPEED-V5.9.34] RTO 后保留最低 4*MSS / prevCwnd/4，避免跌回单包龟速恢复\n"
-            "\t\t\t\t\tc.cwnd = min(c.ssthresh, max(4*uint32(c.mss), prevCwnd/4))\n"
-            "\t\t\t\t}",
-        ),
-        # 9) 平滑唤醒写协程（避免 4MB 窗口等到空一半 2MB 才唤醒）
+        (soft_loss_original, soft_loss_replacement),
+        (rto_original, rto_replacement),
         (
             "\tlimit := min(c.sndWnd, uint32(c.window))\n\tenough := limit / 2",
             "\tlimit := min(c.sndWnd, uint32(c.window))\n\tenough := min(limit/4, 16*uint32(c.mss))",
@@ -136,7 +217,6 @@ def patch_xray_lightweight_tcp_v581():
             "\tsize := len(s.payload) + s.rest",
             "\tsize := len(s.payload) + s.rest\n\tif size > 0 {\n\t\tc.lastRxAt = time.Now()\n\t}",
         ),
-        # 14) 零窗口探测 (case c.blocked:) 增加 30s 死连接上限，且收到有效窗口打开 ACK 时清零 stalled
         (
             "\tc.sndWnd = window\n\t// the writer goes on when it can write a good part of the window",
             "\tif c.blocked && c.sndUna == c.sndNxt && window > 0 {\n\t\tc.stalled = 0\n\t}\n\tc.sndWnd = window\n\t// the writer goes on when it can write a good part of the window",
@@ -158,7 +238,6 @@ def patch_xray_lightweight_tcp_v581():
             "\t\t}\n"
             "\t\tc.arm(tcpTick)",
         ),
-        # 注册延后至 DialTCP 与 stack.go 完成初始化并在 s.mu 锁内接纳后执行。
         (
             "\tc.sack, c.stamps, c.rcvShift, c.opened = true, s.stamps, tcpWindowShift, opened\n"
             "\ts.conns[f] = c\n"
@@ -187,6 +266,22 @@ def patch_xray_lightweight_tcp_v581():
             raise RuntimeError(f"❌ [WARP/TCPLW-V5.9.12] 第 {idx} 处锚点未匹配 ({tcplw_path}): {old.strip()}")
         code = code.replace(old, new, 1)
         applied += 1
+
+    profile_constants = (
+        "\n// [XRAY-TCPLW-PROFILE-CONSTANTS]\n"
+        "const (\n"
+        f'\twarpRemoteBuildProfile = "{profile}"\n'
+        f"\twarpRemoteInitialCwndMSS = {settings['initial_cwnd_mss']}\n"
+        f"\twarpRemoteAckEveryMSS = {settings['ack_every_mss']}\n"
+        f"\twarpRemoteSYNRTOTicks = {settings['syn_rto_ticks']}\n"
+        f"\twarpRemoteGrowthFactor = {settings['growth_factor'] or 0}\n"
+        f"\twarpRemoteGrowthAckDivisor = {settings['growth_ack_divisor'] or 1}\n"
+        f"\twarpRemoteSoftLossNumerator = {settings['soft_loss_num'] or 0}\n"
+        f"\twarpRemoteSoftLossDenominator = {settings['soft_loss_den']}\n"
+        f"\twarpRemoteSoftLossFloorMSS = {settings['soft_loss_floor_mss']}\n"
+        f"\twarpRemoteRTOFloorMSS = {settings['rto_floor_mss'] or 0}\n"
+        ")\n"
+    )
 
     wake_helper = """
 
@@ -245,7 +340,7 @@ func wakeStalledWGTCPConns() {
 			c.recovering = false
 			resetTicks := tcpRetransmitTicks
 			if c.stack.stamps {
-				resetTicks = max(5, c.answerTicks())
+                resetTicks = max(warpRemoteSYNRTOTicks, c.answerTicks())
 			}
 			if c.retransmitTicks > resetTicks {
 				c.retransmitTicks = resetTicks
@@ -254,7 +349,7 @@ func wakeStalledWGTCPConns() {
 				c.sendSyn()
 				c.timedAt = time.Time{}
 			} else {
-				minCwnd := uint32(48 * c.mss)
+                minCwnd := uint32(warpRemoteInitialCwndMSS * c.mss)
 				if c.cwnd < minCwnd {
 					c.cwnd = minCwnd
 				}
@@ -287,6 +382,8 @@ func wakeStalledWGTCPConns() {
 	}
 }
 """
+    wake_helper = profile_constants + wake_helper + f"\n{profile_marker}\n"
+
     if already_patched:
         if compact_code.count(re.sub(r"\s+", "", wake_helper)) != 1:
             raise RuntimeError(f"{tcplw_path} 的 TCP helper 不完整，请使用干净源码重建")
@@ -339,13 +436,10 @@ func wakeStalledWGTCPConns() {
             if "[WARP-SPEED-TESTS-V5.9.12]" not in f.read():
                 raise RuntimeError(f"{speed_test_path} 已存在非本补丁文件，停止覆盖")
 
-    # [TCP-PAIR-WRITE-V5.9.10] 两份源码全部验证成功后才写入；异常时恢复已替换文件。
     write_text_transaction({tcplw_path: code, stack_path: st_code})
-
-    # 注入独立单元测试文件，由 Actions 的整个 proxy/tun 包测试执行。
     install_go_file("proxy_tun/zz_warp_speed_test.go", speed_test_path)
-
     print(
-        f"  ✔ [WARP/TCPLW-V5.9.12] 已升级 {tcplw_path} & {stack_path} ({applied} 处: "
-        "远端16MSS起步/2MSS确认 + 上游丢包减半与RTO退避 + 锁内注册与漫游恢复)"
+        f"  ✔ [WARP/TCPLW-V5.9.68/{profile}] 已升级 {tcplw_path} & {stack_path} "
+        f"({applied} 处, remote window={settings['window']}, "
+        f"startup={settings['initial_cwnd_mss']} MSS, give-up={settings['give_up_minutes']} min)"
     )
