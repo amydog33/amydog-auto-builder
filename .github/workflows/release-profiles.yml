@@ -29,11 +29,12 @@ jobs:
   dispatch-profile-builds:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 100
     permissions:
       actions: write
       contents: read
     steps:
-      - name: Start all Windows profile builds
+      - name: Dispatch and wait for all Windows profile builds
         uses: actions/github-script@v7
         with:
           script: |
@@ -42,6 +43,17 @@ jobs:
               'windows-high-throughput-v5968',
               'windows-weak-network-v5968',
             ];
+            const baseline = new Map();
+            for (const branch of profiles) {
+              const response = await github.rest.actions.listWorkflowRuns({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: 'build.yml',
+                branch,
+                per_page: 1,
+              });
+              baseline.set(branch, response.data.workflow_runs[0]?.id ?? 0);
+            }
             for (const branch of profiles) {
               await github.rest.actions.createWorkflowDispatch({
                 owner: context.repo.owner,
@@ -51,9 +63,42 @@ jobs:
               });
               core.info('Dispatched Build Custom Xray for ' + branch);
             }
+            const found = new Map();
+            const deadline = Date.now() + 95 * 60 * 1000;
+            while (Date.now() < deadline) {
+              for (const branch of profiles) {
+                const prior = found.get(branch);
+                if (prior?.status === 'completed') continue;
+                const response = await github.rest.actions.listWorkflowRuns({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  workflow_id: 'build.yml',
+                  branch,
+                  per_page: 10,
+                });
+                const run = response.data.workflow_runs.find(item => item.event === 'workflow_dispatch' && item.id > baseline.get(branch));
+                if (run) {
+                  found.set(branch, run);
+                  if (run.status === 'completed' && run.conclusion !== 'success') {
+                    throw new Error(branch + ' build ' + run.id + ' failed: ' + run.conclusion);
+                  }
+                  if (run.status === 'completed') core.info(branch + ' build ' + run.id + ' succeeded');
+                }
+              }
+              if (profiles.every(branch => found.get(branch)?.status === 'completed' && found.get(branch)?.conclusion === 'success')) return;
+              await new Promise(resolve => setTimeout(resolve, 10000));
+            }
+            const pending = profiles.filter(branch => found.get(branch)?.status !== 'completed').join(', ');
+            throw new Error('Timed out waiting for profile builds: ' + pending);
 
   check-builds:
-    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+    needs: dispatch-profile-builds
+    if: >-
+      always() &&
+      (
+        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+        ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs['dispatch-profile-builds'].result == 'success')
+      )
     runs-on: windows-latest
     outputs:
       ready: ${{ steps.inspect.outputs.ready }}
