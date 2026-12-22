@@ -1,4 +1,13 @@
 # 仓库模块导诊图（供 AI 快速定位，改代码前必读）
+
+## Windows profile build and release
+
+- 固定上游：XTLS/Xray-core `v26.11.9`；补丁版本：`V5.9.68`；目标平台：Windows amd64。
+- 三个独立构建分支：`windows-stable-v5968`、`windows-high-throughput-v5968`、`windows-weak-network-v5968`。每个分支的工作流只构建自身 profile，并从干净上游 tag checkout。
+- 三条分支是发布构建入口，不需要创建 PR 合并到 `main`。统一 Release：`v26.11.9-v5.9.68`；发布工作流会检查三种 profile 的最新成功构建、构建来源指纹和每个 ZIP 的 SHA-256。
+- Release 必须包含三份带 profile 后缀的 ZIP 和三份 `.sha256` 文件。SHA-256 sidecar 需要与 ZIP 实际摘要一致。
+- 旧 staging 分支 `windows-tcp-profiles-v5968` 的构建工作流已停用，不用于发布。
+
 - patch.py：总入口、版本号 PATCH_VERSION、功能总开关
 - patches/warp_suite.py：WARP/WireGuard 主逻辑（bind.go 收发双端64包批处理+穿透统计包装层启用ReadFromUDPAddrPort零分配批收/精确补记ReadCounter+批计数单锁+Send锁外预扫与批发送快路径(已补reserved)+链式全双工零锁+12MB UDP缓冲/激进RTT自适应握手竞速+影子换口与主动swapLocalUDP互斥/代际作废防互踩+过期Type2排空与FinalMask隔离+同口DATA-HEAL纯净Type1探活与ewmaRTT+180ms影子等待+TRICKLE-HEAL 45s防抖/50ms死口瞬救/双轨诱饵+纯净Type1交替握手/握手波次飞行保护防冷启动早产换口退避死循环/真实黑洞断流自愈消除YouTube误杀/禁用Type4重复包防重放丢弃与发包锁争抢/AmneziaWG式I1-I2-Type1-I3 QUIC多包握手伪装+活跃流5~12s紧凑非mod16混入与KeepAlive配对伴随、send.go 小TCP打散0~48B/UDP>160B 零冗余填充、netstack.go RFC8305 45ms极速DNS+450ms对冲/1.8s单次超时+220ms Happy Eyeballs+BatchSize=64批读+2048高吞吐队列+DNS(53)高优(FQ-CoDel 16包配额公平调度)+窗口跃迁安全CAKE式纯TCP ACK去重+QUIC FIFO零乱序+校验和预检型min(tun.MTU(),1280) TCP SYN MSS钳位+原生TCP连接、DNS对冲与SWR缓存+单双栈胜出IP置顶缓存、KeepAlive、gVisor LFN 512K保底/8M/6M/32M窗口+InitCwnd=64+Cubic0.85/C0.80/WEst7.5/FastConv0.96+HyStart防早退+8192队列+channel.Endpoint有界阻塞背压(12ms上限防死锁)+WireGuard 专用 gVisor 关闭 RACK/TLP（借鉴 Xray-core PR #5600，通用 gVisor 栈不变）、PR #7372）
 - patches/files/wg_device/fast_rekey.go：WireGuard 快速重握（>=1.5s精确触发返回值对齐）、下行认证丢包率统计
