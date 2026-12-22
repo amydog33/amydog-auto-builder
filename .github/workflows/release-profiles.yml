@@ -122,9 +122,54 @@ jobs:
             if ($manifest.profile -ne $profile.name -or $manifest.branch -ne $profile.branch) { throw "Manifest identity mismatch for $($profile.name)" }
             if ($manifest.patch_version -ne 'V5.9.68' -or $manifest.upstream_tag -ne 'v26.11.9') { throw "Unexpected source version for $($profile.name)" }
             if ($manifest.run_id -ne $profile.run -or $manifest.commit -ne $profile.sha) { throw "Manifest does not match the Actions run for $($profile.name)" }
-            if ($manifest.source_sha256 -notmatch '^[0-9a-f]{64}$') { throw "Invalid source fingerprint for $($profile.name)" }
-            if ($null -eq $sourceHash) { $sourceHash = $manifest.source_sha256 }
-            elseif ($sourceHash -ne $manifest.source_sha256) { throw 'Profile builds were made from different patch sources; refusing to publish a mixed Release.' }
+            if ($manifest.source_sha256 -notmatch '^[0-9a-f]{64}
+            $expectedHash = ((Get-Content -Raw $checksumPath).Trim() -split '\s+')[0].ToLowerInvariant()
+            $actualHash = (Get-FileHash -Algorithm SHA256 $archivePath).Hash.ToLowerInvariant()
+            if ($expectedHash -notmatch '^[0-9a-f]{64}$' -or $expectedHash -ne $actualHash) { throw "SHA-256 verification failed for $($profile.archive)" }
+            Write-Host "$($profile.name): source=$sourceHash zip-sha256=$actualHash"
+          }
+      - name: Publish combined Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v26.11.9-v5.9.68
+          name: Xray-core v26.11.9 - V5.9.68 Windows Profiles
+          body: |
+            固定上游 XTLS/Xray-core v26.11.9 和补丁 V5.9.68。
+            stable、high-throughput、weak-network 分别在独立分支中从干净源码构建。发布门禁校验三份产物来自同一补丁源码指纹，并验证每个 ZIP 的 SHA-256 sidecar。
+            核心版本输出和 ZIP 资产名均包含 profile 标识；每个 ZIP 附 SHA-256。
+          files: |
+            dist/*.zip
+            dist/*.zip.sha256
+          fail_on_unmatched_files: true
+          overwrite_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+) { throw "Invalid source fingerprint for $($profile.name)" }
+            if ($manifest.helper_commit -notmatch '^[0-9a-f]{40}
+            $expectedHash = ((Get-Content -Raw $checksumPath).Trim() -split '\s+')[0].ToLowerInvariant()
+            $actualHash = (Get-FileHash -Algorithm SHA256 $archivePath).Hash.ToLowerInvariant()
+            if ($expectedHash -notmatch '^[0-9a-f]{64}$' -or $expectedHash -ne $actualHash) { throw "SHA-256 verification failed for $($profile.archive)" }
+            Write-Host "$($profile.name): source=$sourceHash zip-sha256=$actualHash"
+          }
+      - name: Publish combined Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v26.11.9-v5.9.68
+          name: Xray-core v26.11.9 - V5.9.68 Windows Profiles
+          body: |
+            固定上游 XTLS/Xray-core v26.11.9 和补丁 V5.9.68。
+            stable、high-throughput、weak-network 分别在独立分支中从干净源码构建。发布门禁校验三份产物来自同一补丁源码指纹，并验证每个 ZIP 的 SHA-256 sidecar。
+            核心版本输出和 ZIP 资产名均包含 profile 标识；每个 ZIP 附 SHA-256。
+          files: |
+            dist/*.zip
+            dist/*.zip.sha256
+          fail_on_unmatched_files: true
+          overwrite_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+) { throw "Invalid main helper commit for $($profile.name)" }
+            if ($null -eq $sourceHash) { $sourceHash = $manifest.source_sha256; $helperCommit = $manifest.helper_commit }
+            elseif ($sourceHash -ne $manifest.source_sha256 -or $helperCommit -ne $manifest.helper_commit) { throw 'Profile builds were made from different main helper revisions; refusing to publish a mixed Release.' }
             $expectedHash = ((Get-Content -Raw $checksumPath).Trim() -split '\s+')[0].ToLowerInvariant()
             $actualHash = (Get-FileHash -Algorithm SHA256 $archivePath).Hash.ToLowerInvariant()
             if ($expectedHash -notmatch '^[0-9a-f]{64}$' -or $expectedHash -ne $actualHash) { throw "SHA-256 verification failed for $($profile.archive)" }

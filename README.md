@@ -3,8 +3,9 @@
 ## Windows profile build and release
 
 - 固定上游：XTLS/Xray-core `v26.11.9`；补丁版本：`V5.9.68`；目标平台：Windows amd64。
-- 三个独立构建分支：`windows-stable-v5968`、`windows-high-throughput-v5968`、`windows-weak-network-v5968`。每个分支的工作流只构建自身 profile，并从干净上游 tag checkout。
-- 三条分支是发布构建入口，不需要创建 PR 合并到 `main`。统一 Release：`v26.11.9-v5.9.68`；发布工作流会检查三种 profile 的最新成功构建、构建来源指纹和每个 ZIP 的 SHA-256。
+- `main` 是公共补丁源码、测试和构建逻辑的唯一维护位置；构建工作流会显式从 `main` checkout helper 源码，并从干净上游 tag checkout Xray-core。
+- `windows-stable-v5968`、`windows-high-throughput-v5968`、`windows-weak-network-v5968` 只保留 profile 对应的触发工作流；它们调用 `main` 上的统一构建工作流，不维护补丁副本。
+- 修改 `main` 公共源码后，在三个 profile 分支分别运行 `Build Custom Xray` 的 `Run workflow` 以构建新版本。统一 Release：`v26.11.9-v5.9.68`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
 - Release 必须包含三份带 profile 后缀的 ZIP 和三份 `.sha256` 文件。SHA-256 sidecar 需要与 ZIP 实际摘要一致。
 - 旧 staging 分支 `windows-tcp-profiles-v5968` 的构建工作流已停用，不用于发布。
 
@@ -21,7 +22,7 @@
 
 ## AI 修改规则
 1. 每次收到用户现象或日志，先读本 README.md 定位对应的 1-2 个文件，严禁通读无关大文件。
-2. 直接原地修改对应文件并同步递增 patch.py 的 PATCH_VERSION，不要输出补丁脚本，不要动 .github/workflows/，不要建前端文件。
+2. 直接原地修改对应公共源码；功能变化时同步递增 patch.py 的 PATCH_VERSION。只有用户明确要求调整构建/发布流程时才修改 .github/workflows/；profile 分支仅保留触发工作流，不在分支维护源码。不要输出补丁脚本或新建前端文件。
 3. 改完后只用 3 句话汇报改了什么，立刻停止。
 4. package.json 已锁定为深色背景 3000 端口防空转保活，与 Xray 核心补丁 100% 解耦，严禁任何情况下的修改（不得改回白底、不得增删脚本或引入业务代码）。
 5. 后续任何优化严禁破坏或回退下方「不可回退的已验证基线」，除非用户明确要求调整对应机制。

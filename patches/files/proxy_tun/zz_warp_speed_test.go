@@ -12,7 +12,29 @@ import (
     "github.com/xtls/xray-core/common/buf"
 )
 
-func TestWARPTCPRemoteStartupStillHalvesOnLoss(t *testing.T) {
+func TestWARPTCPProfileParameters(t *testing.T) {
+    type profileParameters struct {
+        window, largeWindow, held, giveUp, initialCwnd, ackEvery, synRTO int
+        shift, growth, growthDivisor, lossNumerator, lossDenominator, lossFloor, rtoFloor int
+    }
+    want, ok := map[string]profileParameters{
+        "stable":          {4 << 20, 8 << 20, 4096, 2 * tcpMinuteTicks, 48, 2, 5, 7, 4, 8, 3, 4, 8, 4},
+        "high-throughput": {8 << 20, 16 << 20, 8192, 2 * tcpMinuteTicks, 64, 8, 5, 8, 6, 4, 7, 8, 8, 4},
+        "weak-network":    {4 << 20, 8 << 20, 4096, 4 * tcpMinuteTicks, 10, 2, 10, 7, 0, 1, 0, 1, 2, 0},
+    }[warpRemoteBuildProfile]
+    if !ok { t.Fatalf("unknown build profile %q", warpRemoteBuildProfile) }
+    if tcpWindow != want.window || tcpLargeWindow != want.largeWindow || tcpHeld != want.held ||
+        tcpGiveUpTicks != want.giveUp || tcpWindowShift != want.shift ||
+        warpRemoteInitialCwndMSS != want.initialCwnd || warpRemoteAckEveryMSS != want.ackEvery ||
+        warpRemoteSYNRTOTicks != want.synRTO || warpRemoteGrowthFactor != want.growth ||
+        warpRemoteGrowthAckDivisor != want.growthDivisor || warpRemoteSoftLossNumerator != want.lossNumerator ||
+        warpRemoteSoftLossDenominator != want.lossDenominator || warpRemoteSoftLossFloorMSS != want.lossFloor ||
+        warpRemoteRTOFloorMSS != want.rtoFloor {
+        t.Fatalf("profile %s settings differ from the locked build policy", warpRemoteBuildProfile)
+    }
+}
+
+func TestWARPTCPRemoteStartupAndLossPolicy(t *testing.T) {
     for _, remote := range []bool{false, true} {
         s := &stack{mtu: 1280, window: tcpLargeWindow, stamps: remote}
         f := flow{src: netip.MustParseAddrPort("192.0.2.1:443"), dst: netip.MustParseAddrPort("192.0.2.2:12345")}
@@ -21,8 +43,12 @@ func TestWARPTCPRemoteStartupStillHalvesOnLoss(t *testing.T) {
         want := uint32(10 * c.mss)
         wantAfter := want / 2
         if remote {
-            want = uint32(48 * c.mss)
-            wantAfter = want * 3 / 4
+            want = uint32(warpRemoteInitialCwndMSS * c.mss)
+            if warpRemoteSoftLossNumerator > 0 {
+                wantAfter = max(want*warpRemoteSoftLossNumerator/warpRemoteSoftLossDenominator, warpRemoteSoftLossFloorMSS*uint32(c.mss))
+            } else {
+                wantAfter = max(want/2, 2*uint32(c.mss))
+            }
         }
         if c.cwnd != want { t.Fatalf("remote=%v: initial cwnd=%d, want %d", remote, c.cwnd, want) }
         c.sndNxt = c.sndUna + c.cwnd
@@ -54,19 +80,23 @@ func TestWARPTCPRemoteACKDoesNotWaitForLargeWindow(t *testing.T) {
             }()
             start := c.rcvNxt
             payload := make([]byte, c.mss)
-            c.receive(segment{seq: c.rcvNxt, flags: tcpAck, payload: payload})
-            select {
-            case <-packets: t.Fatal("one full segment was acknowledged before the reader or timer")
-            default:
+            threshold := int(warpRemoteAckEveryMSS)
+            for i := 0; i < threshold; i++ {
+                c.receive(segment{seq: c.rcvNxt, flags: tcpAck, payload: payload})
+                if remote && i+1 < threshold {
+                    select {
+                    case <-packets: t.Fatal("remote ACK was emitted before the configured threshold")
+                    default:
+                    }
+                }
             }
-            c.receive(segment{seq: c.rcvNxt, flags: tcpAck, payload: payload})
             if remote {
                 select {
                 case p := <-packets:
-                    if got := binary.BigEndian.Uint32(p[c.ipSize+8:]); got != start+uint32(2*c.mss) {
-                        t.Fatalf("ack=%d, want %d", got, start+uint32(2*c.mss))
+                    if got := binary.BigEndian.Uint32(p[c.ipSize+8:]); got != start+uint32(threshold*c.mss) {
+                        t.Fatalf("ack=%d, want %d", got, start+uint32(threshold*c.mss))
                     }
-                default: t.Fatal("remote ACK is waiting for the receive window or timer")
+                default: t.Fatal("remote ACK is waiting for the configured threshold or timer")
                 }
             } else {
                 select {
@@ -104,7 +134,10 @@ func TestWARPTCPRemoteRTOStillBacksOff(t *testing.T) {
         if c.timer != nil { c.timer.Stop() }
         c.sndQueue = buf.ReleaseMulti(c.sndQueue)
     }()
-    wantCwnd := min(c.ssthresh, max(4*uint32(c.mss), prevCwnd/4))
+    wantCwnd := uint32(c.mss)
+    if warpRemoteRTOFloorMSS > 0 {
+        wantCwnd = max(warpRemoteRTOFloorMSS*uint32(c.mss), min(c.ssthresh, prevCwnd/4))
+    }
     if c.retransmits != 1 || c.retransmitTicks != 2*before || c.cwnd != wantCwnd {
         t.Fatalf("RTO policy changed: retransmits=%d ticks=%d cwnd=%d want=%d", c.retransmits, c.retransmitTicks, c.cwnd, wantCwnd)
     }
@@ -124,8 +157,8 @@ func TestWARPTCPRemoteHighRTTInitialRTO(t *testing.T) {
     s := &stack{ctx: context.Background(), mtu: 1280, window: tcpLargeWindow, stamps: true, tun: l}
     f := flow{src: netip.MustParseAddrPort("192.0.2.1:443"), dst: netip.MustParseAddrPort("192.0.2.2:12345")}
     c := newTCPConn(s, f)
-    if c.retransmitTicks < 5 {
-        t.Fatalf("remote initial retransmitTicks=%d, want >= 5 (500ms)", c.retransmitTicks)
+    if c.retransmitTicks != warpRemoteSYNRTOTicks {
+        t.Fatalf("remote initial retransmitTicks=%d, want profile ticks=%d", c.retransmitTicks, warpRemoteSYNRTOTicks)
     }
     for i := 0; i < 4; i++ {
         c.tick()
@@ -196,8 +229,12 @@ func TestWARPTCPRemoteSingleReorderedSACKDoesNotHalveCwnd(t *testing.T) {
     binary.BigEndian.PutUint32(sack4[0:4], c.sndUna+uint32(6*c.mss))
     binary.BigEndian.PutUint32(sack4[4:8], c.sndUna+uint32(7*c.mss))
     c.acknowledge(segment{seq: c.rcvNxt, ack: c.sndUna, flags: tcpAck, window: 65535, options: append([]byte{5, 10}, sack4...)})
-    if !c.recovering || c.cwnd != beforeCwnd*3/4 {
-        t.Fatalf("expected >=3 SACKed segments / >=4*MSS to trigger 0.75x fast recovery: recovering=%v cwnd=%d want=%d", c.recovering, c.cwnd, beforeCwnd*3/4)
+    wantCwnd := max(min(beforeCwnd, c.sndNxt-c.sndUna)/2, 2*uint32(c.mss))
+    if warpRemoteSoftLossNumerator > 0 {
+        wantCwnd = max(beforeCwnd*warpRemoteSoftLossNumerator/warpRemoteSoftLossDenominator, warpRemoteSoftLossFloorMSS*uint32(c.mss))
+    }
+    if !c.recovering || c.cwnd != wantCwnd {
+        t.Fatalf("expected configured SACK loss recovery: recovering=%v cwnd=%d want=%d", c.recovering, c.cwnd, wantCwnd)
     }
 }
 
