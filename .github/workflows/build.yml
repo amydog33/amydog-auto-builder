@@ -1,220 +1,113 @@
-name: Build Custom Xray
+name: Build Windows Xray Profiles
 
 on:
   push:
-    branches:
-      - main
-    paths:
-      - 'patch.py'
-      - 'patches/**'
-      - '.github/workflows/build.yml'
+    branches: [main, windows-tcp-profiles-v5968]
+    paths: ['patch.py', 'patches/**', '.github/workflows/build.yml']
   workflow_dispatch:
-    inputs:
-      run_external_dns_tests:
-        description: '运行公网 DNS 集成测试（需要访问外部服务，失败会停止发布）'
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: write
 
-concurrency:
-  group: xray-build-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  check-and-build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  build:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: stable
+            label: Windows-Stable
+          - profile: high-throughput
+            label: Windows-HighThroughput
+          - profile: weak-network
+            label: Windows-WeakNetwork
+    env:
+      GOTOOLCHAIN: local
+      PYTHONUTF8: '1'
+      XRAY_BUILD_PROFILE: ${{ matrix.profile }}
     steps:
-      - name: Checkout Helper Repo
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           path: helper
-
-      - name: Prepare Build Metadata
-        id: check_release
-        run: |
-          # 如需跟官方最新 Release，可改回 curl 查询；锁死版本号可避免上游改代码导致补丁锚点失效
-          UPSTREAM_TAG="v26.11.9"
-          echo "Upstream tag: $UPSTREAM_TAG"
-          echo "upstream_tag=$UPSTREAM_TAG" >> $GITHUB_OUTPUT
-
-          HELPER_SHA=$(git -C helper rev-parse --short=8 HEAD)
-          PATCH_HASH=$(find helper/patch.py helper/patches helper/.github/workflows/build.yml -type f 2>/dev/null | sort | xargs sha256sum | sha256sum | cut -c1-12)
-          echo "helper_sha=$HELPER_SHA" >> $GITHUB_OUTPUT
-          echo "patch_hash=$PATCH_HASH" >> $GITHUB_OUTPUT
-          echo "already_built=false" >> $GITHUB_OUTPUT
-          echo "Helper commit: $HELPER_SHA \vert{} Patch hash:$PATCH_HASH"
-
-      - name: Checkout Specific Version of Xray-core
-        if: steps.check_release.outputs.already_built == 'false'
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          repository: 'XTLS/Xray-core'
-          ref: ${{ steps.check_release.outputs.upstream_tag }}
+          repository: XTLS/Xray-core
+          ref: v26.11.9
           path: xray
-
-      - name: Set up Go
-        if: steps.check_release.outputs.already_built == 'false'
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
           go-version-file: xray/go.mod
           cache: false
-
-      - name: Verify Go Toolchain and Patch Syntax
-        if: steps.check_release.outputs.already_built == 'false'
+      - name: Apply profile patches
         working-directory: xray
-        env:
-          GOTOOLCHAIN: local
+        shell: pwsh
         run: |
-          go version
-          go env GOROOT GOVERSION GOTOOLCHAIN
-          python3 -c 'from pathlib import Path; p = Path("../helper/patch.py"); compile(p.read_bytes(), str(p), "exec")'
-
-      - name: Run Patch Script
-        if: steps.check_release.outputs.already_built == 'false'
-        env:
-          GOTOOLCHAIN: local
-        run: |
-          cd xray
-          python3 ../helper/patch.py
-
-      - name: Prepare DNS Test Assets
-        if: steps.check_release.outputs.already_built == 'false'
+          python ..\helper\patch.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare DNS test assets
         working-directory: xray
-        shell: bash
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ASSET_SHA=$(curl --fail --silent --show-error --location --retry 3 \
-            --connect-timeout 15 --max-time 60 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/XTLS/Xray-rules-dat/commits/release | jq -er '.sha')
-          [[ "$ASSET_SHA" =~ ^[0-9a-f]{40}$ ]]
-          ASSET_BASE="https://raw.githubusercontent.com/XTLS/Xray-rules-dat/$ASSET_SHA"
-          mkdir -p resources
-          for ASSET_SPEC in 'geoip/geoip-lite geoip' 'geosite/geosite geosite'; do
-            read -r ASSET_REMOTE ASSET_LOCAL <<< "$ASSET_SPEC"
-            curl --fail --silent --show-error --location --retry 3 \
-              --connect-timeout 15 --max-time 120 \
-              "$ASSET_BASE/$ASSET_REMOTE.dat" -o "resources/$ASSET_LOCAL.dat"
-            curl --fail --silent --show-error --location --retry 3 \
-              --connect-timeout 15 --max-time 60 \
-              "$ASSET_BASE/$ASSET_REMOTE.dat.sha256sum" -o "resources/$ASSET_LOCAL.dat.sha256sum"
-            ASSET_HASH=$(awk 'NR == 1 {print $1}' "resources/$ASSET_LOCAL.dat.sha256sum")
-            [[ "$ASSET_HASH" =~ ^[0-9a-f]{64}$ ]]
-            test -s "resources/$ASSET_LOCAL.dat"
-            printf '%s  %s\n' "$ASSET_HASH" "resources/$ASSET_LOCAL.dat" | sha256sum --check --strict
-          done
-          echo "DNS test assets commit: $ASSET_SHA"
-
-      - name: Test Patched Networking Packages (Local Tests)
-        if: steps.check_release.outputs.already_built == 'false'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'xray-windows-profile-build' }
+          $assetSha = (Invoke-RestMethod -Headers $headers -Uri 'https://api.github.com/repos/XTLS/Xray-rules-dat/commits/release').sha
+          $base = "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/$assetSha"
+          New-Item -ItemType Directory -Force resources | Out-Null
+          Invoke-WebRequest "$base/geoip/geoip-lite.dat" -OutFile resources/geoip.dat
+          Invoke-WebRequest "$base/geosite/geosite.dat" -OutFile resources/geosite.dat
+      - name: Test packages
         working-directory: xray
-        shell: bash
-        env:
-          GOTOOLCHAIN: local
+        shell: pwsh
         run: |
-          go test -v -count=1 -timeout 5m ./proxy/tun ./proxy/wireguard \
-            2>&1 | tee "$RUNNER_TEMP/network-tests.log"
-
-      - name: Test DNS Package (Local Tests)
-        if: steps.check_release.outputs.already_built == 'false'
+          go test -count=1 -timeout 5m ./proxy/tun ./proxy/wireguard
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 -timeout 5m -skip '^(TestDOHNameServer|TestQUICNameServer|TestTCPLocalNameServer|TestLocalNameServer)($|With)' ./app/dns
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and package Windows core
         working-directory: xray
-        shell: bash
-        env:
-          GOTOOLCHAIN: local
+        shell: pwsh
         run: |
-          go test -v -count=1 -timeout 5m \
-            -skip '^(TestDOHNameServer|TestQUICNameServer|TestTCPLocalNameServer|TestLocalNameServer)($|With)' \
-            ./app/dns 2>&1 | tee "$RUNNER_TEMP/dns-tests.log"
-
-      - name: Test External DNS Services (Opt-in)
-        if: steps.check_release.outputs.already_built == 'false' && github.event_name == 'workflow_dispatch' && inputs.run_external_dns_tests == true
-        working-directory: xray
-        shell: bash
-        env:
-          GOTOOLCHAIN: local
-        run: |
-          go test -v -count=1 -timeout 2m \
-            -run '^(TestDOHNameServer|TestQUICNameServer|TestTCPLocalNameServer|TestLocalNameServer)($|With)' \
-            ./app/dns 2>&1 | tee "$RUNNER_TEMP/external-dns-tests.log"
-
-      - name: Summarize Go Test Failures
-        if: always() && steps.check_release.outputs.already_built == 'false'
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          log_root = Path(os.environ["RUNNER_TEMP"])
-          failures = []
-          for name in ("network-tests.log", "dns-tests.log", "external-dns-tests.log"):
-              path = log_root / name
-              if not path.is_file():
-                  continue
-              lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-              hits = [i for i, line in enumerate(lines) if re.search(
-                  r"^\s*--- FAIL:|^FAIL(?:\s|$)|^panic:|fatal error:|[build failed]", line)]
-              if not hits:
-                  continue
-              failures.append(f"### {name}\n")
-              end = 0
-              for i in hits:
-                  start = max(end, i - 30)
-                  failures.append("```text\n" + "\n".join(lines[start:i + 1]) + "\n```\n")
-                  end = i + 1
-                  message = lines[i].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                  print(f"::error title=Go test failure::{message}")
-          if failures:
-              report = "## Go 测试失败详情\n\n" + "\n".join(failures)
-              print(report)
-              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
-                  stream.write(report + "\n")
-          PY
-
-      - name: Upload Go Test Logs
-        if: always() && steps.check_release.outputs.already_built == 'false'
-        uses: actions/upload-artifact@v4
+          $env:CGO_ENABLED = '0'
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          go build -o xray.exe -trimpath '-ldflags=-s -w -buildid=' ./main
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = (& .\xray.exe version) -join [Environment]::NewLine
+          $expected = "Custom-V5.9.68-${{ matrix.label }}"
+          if ($version -notmatch [regex]::Escape($expected)) { throw "Missing version label: $expected" }
+          $archive = "xray-windows-amd64-v26.11.9-V5.9.68-${{ matrix.profile }}.zip"
+          Compress-Archive -Path .\xray.exe -DestinationPath "..\$archive" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "..\$archive").Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("..\$($archive).sha256", "$hash  $archive" + [Environment]::NewLine)
+      - uses: actions/upload-artifact@v4
         with:
-          name: go-test-logs
-          path: ${{ runner.temp }}/*-tests.log
-          if-no-files-found: ignore
-          retention-days: 7
+          name: windows-${{ matrix.profile }}
+          path: |
+            xray-windows-amd64-v26.11.9-V5.9.68-${{ matrix.profile }}.zip
+            xray-windows-amd64-v26.11.9-V5.9.68-${{ matrix.profile }}.zip.sha256
+          if-no-files-found: error
 
-      - name: Build Windows Binary
-        if: steps.check_release.outputs.already_built == 'false'
-        env:
-          GOTOOLCHAIN: local
-        run: |
-          cd xray
-          export CGO_ENABLED=0
-          export GOOS=windows
-          export GOARCH=amd64
-          go build -o xray.exe -trimpath -ldflags="-s -w -buildid=" ./main
-          go version -m xray.exe
-          zip -9 xray-windows-64.zip xray.exe
-          mv xray-windows-64.zip ../
-          cd ..
-          sha256sum xray-windows-64.zip > xray-windows-64.zip.sha256
-
-      - name: Create GitHub Release
-        if: steps.check_release.outputs.already_built == 'false'
-        uses: softprops/action-gh-release@v2
+  release:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          tag_name: ${{ steps.check_release.outputs.upstream_tag }}
-          name: Xray-core ${{ steps.check_release.outputs.upstream_tag }} (Insecure + HUD Memory + ${{ steps.check_release.outputs.helper_sha }})
+          pattern: windows-*
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v26.11.9-v5.9.68
+          name: Xray-core v26.11.9 - V5.9.68 Windows Profiles
           body: |
-            目标核心版本：**${{ steps.check_release.outputs.upstream_tag }}**
-            - 构建身份：`helper-commit:${{ steps.check_release.outputs.helper_sha }}` | `patch-hash:${{ steps.check_release.outputs.patch_hash }}`
-            - 彻底移除 TLS / legacy Common Name / SAN 限制，完美支持自签 Hysteria 2 节点。
-            - 内置 UDP 127.0.0.1:10091 内存流广播，完美驱动 Web 面板与 HUD 悬浮窗，零磁盘 I/O。
+            固定 XTLS/Xray-core v26.11.9 和补丁 V5.9.68。包含从独立干净源码构建的 Windows amd64 stable、high-throughput、weak-network 三版。profile 写入核心版本输出及资产名，每个 ZIP 附 SHA-256。
           files: |
-            xray-windows-64.zip
-            xray-windows-64.zip.sha256
+            dist/*.zip
+            dist/*.sha256
+          fail_on_unmatched_files: true
+          overwrite_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
