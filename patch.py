@@ -51,7 +51,7 @@ def main():
         enable_udpbuf=True,
         enable_obfs=True,
     )
-    patch_dns_and_sockopt_v585()
+    patch_dns_and_wg_domain_v585()
     patch_wg_sockopt_v595()
     patch_xray_lightweight_tcp_v581(profile)
     apply_build_profile_label(profile)
