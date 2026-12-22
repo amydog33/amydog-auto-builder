@@ -144,7 +144,7 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
             "\t\t\t\tc.cwnd, c.lost = uint32(c.mss), c.sndNxt\n"
             "\t\t\t\tif c.stack.stamps {\n"
             f"\t\t\t\t\t// [WARP-SPEED-PROFILE] {profile} retransmission timeout floor.\n"
-            "\t\t\t\t\tc.cwnd = min(c.ssthresh, max(warpRemoteRTOFloorMSS*uint32(c.mss), prevCwnd/4))\n"
+            "\t\t\t\t\tc.cwnd = max(warpRemoteRTOFloorMSS*uint32(c.mss), min(c.ssthresh, prevCwnd/4))\n"
             "\t\t\t\t}"
         )
 

@@ -136,7 +136,7 @@ func TestWARPTCPRemoteRTOStillBacksOff(t *testing.T) {
     }()
     wantCwnd := uint32(c.mss)
     if warpRemoteRTOFloorMSS > 0 {
-        wantCwnd = min(c.ssthresh, max(warpRemoteRTOFloorMSS*uint32(c.mss), prevCwnd/4))
+        wantCwnd = max(warpRemoteRTOFloorMSS*uint32(c.mss), min(c.ssthresh, prevCwnd/4))
     }
     if c.retransmits != 1 || c.retransmitTicks != 2*before || c.cwnd != wantCwnd {
         t.Fatalf("RTO policy changed: retransmits=%d ticks=%d cwnd=%d want=%d", c.retransmits, c.retransmitTicks, c.cwnd, wantCwnd)
@@ -157,8 +157,8 @@ func TestWARPTCPRemoteHighRTTInitialRTO(t *testing.T) {
     s := &stack{ctx: context.Background(), mtu: 1280, window: tcpLargeWindow, stamps: true, tun: l}
     f := flow{src: netip.MustParseAddrPort("192.0.2.1:443"), dst: netip.MustParseAddrPort("192.0.2.2:12345")}
     c := newTCPConn(s, f)
-    if c.retransmitTicks < 5 {
-        t.Fatalf("remote initial retransmitTicks=%d, want >= 5 (500ms)", c.retransmitTicks)
+    if c.retransmitTicks != warpRemoteSYNRTOTicks {
+        t.Fatalf("remote initial retransmitTicks=%d, want profile ticks=%d", c.retransmitTicks, warpRemoteSYNRTOTicks)
     }
     for i := 0; i < 4; i++ {
         c.tick()
