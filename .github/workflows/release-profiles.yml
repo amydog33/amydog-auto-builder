@@ -1,6 +1,14 @@
 name: Publish Windows Profile Release
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'patch.py'
+      - 'patches/**'
+      - '.github/workflows/build.yml'
+      - '.github/workflows/release-profiles.yml'
+  workflow_dispatch:
   workflow_run:
     workflows: [Build Custom Xray]
     types: [completed]
@@ -18,8 +26,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  dispatch-profile-builds:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Start all Windows profile builds
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const profiles = [
+              'windows-stable-v5968',
+              'windows-high-throughput-v5968',
+              'windows-weak-network-v5968',
+            ];
+            for (const branch of profiles) {
+              await github.rest.actions.createWorkflowDispatch({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: 'build.yml',
+                ref: branch,
+              });
+              core.info('Dispatched Build Custom Xray for ' + branch);
+            }
+
   check-builds:
-    if: github.event.workflow_run.conclusion == 'success'
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
     runs-on: windows-latest
     outputs:
       ready: ${{ steps.inspect.outputs.ready }}
