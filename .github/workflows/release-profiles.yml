@@ -1,0 +1,99 @@
+name: Publish Windows Profile Release
+
+on:
+  workflow_run:
+    workflows: [Build Custom Xray]
+    types: [completed]
+    branches:
+      - windows-stable-v5968
+      - windows-high-throughput-v5968
+      - windows-weak-network-v5968
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: xray-v26.11.9-v5.9.68-release
+  cancel-in-progress: false
+
+jobs:
+  check-builds:
+    runs-on: windows-latest
+    outputs:
+      ready: ${{ steps.inspect.outputs.ready }}
+      stable_run_id: ${{ steps.inspect.outputs.stable_run_id }}
+      high_run_id: ${{ steps.inspect.outputs.high_run_id }}
+      weak_run_id: ${{ steps.inspect.outputs.weak_run_id }}
+    steps:
+      - name: Check latest profile runs
+        id: inspect
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const profiles = [
+              ['windows-stable-v5968', 'stable_run_id'],
+              ['windows-high-throughput-v5968', 'high_run_id'],
+              ['windows-weak-network-v5968', 'weak_run_id'],
+            ];
+            for (const [branch, output] of profiles) {
+              const response = await github.rest.actions.listWorkflowRuns({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: 'build.yml',
+                branch,
+                per_page: 1,
+              });
+              const run = response.data.workflow_runs[0];
+              if (!run || run.status !== 'completed' || run.conclusion !== 'success') {
+                core.info('Waiting for successful latest build on ' + branch);
+                core.setOutput('ready', 'false');
+                return;
+              }
+              core.setOutput(output, String(run.id));
+              core.info(branch + ' run ' + run.id + ' succeeded');
+            }
+            core.setOutput('ready', 'true');
+
+  publish:
+    needs: check-builds
+    if: needs.check-builds.outputs.ready == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Download stable artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-stable
+          run-id: ${{ needs.check-builds.outputs.stable_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dist
+      - name: Download high-throughput artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-high-throughput
+          run-id: ${{ needs.check-builds.outputs.high_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dist
+      - name: Download weak-network artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-weak-network
+          run-id: ${{ needs.check-builds.outputs.weak_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dist
+      - name: Publish combined release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v26.11.9-v5.9.68
+          name: Xray-core v26.11.9 - V5.9.68 Windows Profiles
+          body: |
+            固定上游 XTLS/Xray-core v26.11.9 和补丁 V5.9.68。
+            stable、high-throughput、weak-network 分别从独立分支和干净源码构建；全部通过测试后汇总发布。
+            核心版本输出、ZIP 文件名均包含 profile 标识；每个 ZIP 附 SHA-256。
+          files: |
+            dist/*.zip
+            dist/*.sha256
+          fail_on_unmatched_files: true
+          overwrite_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
