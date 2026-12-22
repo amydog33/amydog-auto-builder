@@ -337,7 +337,7 @@ def patch_dns_and_wg_domain_v585():
                 '\t\t\tdomainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, info.clientIdx))\n'
                 "\t\t\tunfiltered := client.expectedIPs == nil && client.unexpectedIPs == nil\n"
                 "\t\t\tdedupKey := dnsDedupKey(client)\n"
-                "\t\t\tif clientUsed[info.clientIdx] || (unfiltered && nameUsed[dedupKey]) {\n"
+                "\t\t\tif _, duplicate := nameUsed[dedupKey]; clientUsed[info.clientIdx] || (unfiltered && duplicate) {\n"
                 "\t\t\t\tcontinue\n"
                 "\t\t\t}\n"
                 "\t\t\tclientUsed[info.clientIdx] = true\n"
@@ -360,7 +360,7 @@ def patch_dns_and_wg_domain_v585():
                 "\t\tfor idx, client := range s.clients {\n"
                 "\t\t\tunfiltered := client.expectedIPs == nil && client.unexpectedIPs == nil\n"
                 "\t\t\tdedupKey := dnsDedupKey(client)\n"
-                "\t\t\tif clientUsed[idx] || (unfiltered && nameUsed[dedupKey]) || client.skipFallback {\n"
+                "\t\t\tif _, duplicate := nameUsed[dedupKey]; clientUsed[idx] || (unfiltered && duplicate) || client.skipFallback {\n"
                 "\t\t\t\tcontinue\n"
                 "\t\t\t}\n"
                 "\t\t\tclientUsed[idx] = true\n"
