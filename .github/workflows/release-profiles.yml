@@ -22,7 +22,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: xray-v26.11.9-v5.9.68-release
+  group: xray-v26.11.9-v5.9.69-release
   cancel-in-progress: false
 
 jobs:
@@ -142,9 +142,9 @@ jobs:
           WEAK_SHA: ${{ needs.check-builds.outputs.weak_sha }}
         run: |
           $profiles = @(
-            @{ name = 'stable'; branch = 'windows-stable-v5968'; manifest = 'build-manifest-stable.json'; archive = 'xray-windows-amd64-v26.11.9-V5.9.68-stable.zip'; run = $env:STABLE_RUN_ID; sha = $env:STABLE_SHA },
-            @{ name = 'high-throughput'; branch = 'windows-high-throughput-v5968'; manifest = 'build-manifest-high-throughput.json'; archive = 'xray-windows-amd64-v26.11.9-V5.9.68-high-throughput.zip'; run = $env:HIGH_RUN_ID; sha = $env:HIGH_SHA },
-            @{ name = 'weak-network'; branch = 'windows-weak-network-v5968'; manifest = 'build-manifest-weak-network.json'; archive = 'xray-windows-amd64-v26.11.9-V5.9.68-weak-network.zip'; run = $env:WEAK_RUN_ID; sha = $env:WEAK_SHA }
+            @{ name = 'stable'; branch = 'windows-stable-v5968'; manifest = 'build-manifest-stable.json'; archive = 'xray-windows-amd64-v26.11.9-V5.9.69-stable.zip'; run = $env:STABLE_RUN_ID; sha = $env:STABLE_SHA },
+            @{ name = 'high-throughput'; branch = 'windows-high-throughput-v5968'; manifest = 'build-manifest-high-throughput.json'; archive = 'xray-windows-amd64-v26.11.9-V5.9.69-high-throughput.zip'; run = $env:HIGH_RUN_ID; sha = $env:HIGH_SHA },
+            @{ name = 'weak-network'; branch = 'windows-weak-network-v5968'; manifest = 'build-manifest-weak-network.json'; archive = 'xray-windows-amd64-v26.11.9-V5.9.69-weak-network.zip'; run = $env:WEAK_RUN_ID; sha = $env:WEAK_SHA }
           )
           $sourceHash = $null
           foreach ($profile in $profiles) {
@@ -154,7 +154,7 @@ jobs:
             if (!(Test-Path $manifestPath) -or !(Test-Path $archivePath) -or !(Test-Path $checksumPath)) { throw "Missing release input for $($profile.name)" }
             $manifest = Get-Content -Raw $manifestPath | ConvertFrom-Json
             if ($manifest.profile -ne $profile.name -or $manifest.branch -ne $profile.branch) { throw "Manifest identity mismatch for $($profile.name)" }
-            if ($manifest.patch_version -ne 'V5.9.68' -or $manifest.upstream_tag -ne 'v26.11.9') { throw "Unexpected source version for $($profile.name)" }
+            if ($manifest.patch_version -ne 'V5.9.69' -or $manifest.upstream_tag -ne 'v26.11.9') { throw "Unexpected source version for $($profile.name)" }
             if ($manifest.run_id -ne $profile.run -or $manifest.commit -ne $profile.sha) { throw "Manifest does not match the Actions run for $($profile.name)" }
             if ($manifest.source_sha256 -notmatch '^[0-9a-f]{64}$') { throw "Invalid source fingerprint for $($profile.name)" }
             if ($manifest.helper_commit -notmatch '^[0-9a-f]{40}$') { throw "Invalid main helper commit for $($profile.name)" }
@@ -168,10 +168,10 @@ jobs:
       - name: Publish combined Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v26.11.9-v5.9.68
-          name: Xray-core v26.11.9 - V5.9.68 Windows Profiles
+          tag_name: v26.11.9-v5.9.69
+          name: Xray-core v26.11.9 - V5.9.69 Windows Profiles
           body: |
-            固定上游 XTLS/Xray-core v26.11.9 和补丁 V5.9.68。
+            固定上游 XTLS/Xray-core v26.11.9 和补丁 V5.9.69。
             stable、high-throughput、weak-network 分别在独立分支中从干净源码构建。发布门禁校验三份产物来自同一补丁源码指纹，并验证每个 ZIP 的 SHA-256 sidecar。
             核心版本输出和 ZIP 资产名均包含 profile 标识；每个 ZIP 附 SHA-256。
           files: |

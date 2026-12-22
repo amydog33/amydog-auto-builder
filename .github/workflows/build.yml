@@ -25,7 +25,7 @@ jobs:
       PYTHONUTF8: '1'
       XRAY_BUILD_PROFILE: ${{ inputs.profile }}
       UPSTREAM_TAG: v26.11.9
-      PATCH_VERSION: V5.9.68
+      PATCH_VERSION: V5.9.69
     steps:
       - name: Checkout canonical helper source from main
         uses: actions/checkout@v4
@@ -155,8 +155,8 @@ jobs:
         with:
           name: windows-${{ inputs.profile }}-v5968
           path: |
-            xray-windows-amd64-v26.11.9-V5.9.68-${{ inputs.profile }}.zip
-            xray-windows-amd64-v26.11.9-V5.9.68-${{ inputs.profile }}.zip.sha256
+            xray-windows-amd64-v26.11.9-V5.9.69-${{ inputs.profile }}.zip
+            xray-windows-amd64-v26.11.9-V5.9.69-${{ inputs.profile }}.zip.sha256
             build-manifest-${{ inputs.profile }}.json
           if-no-files-found: error
           retention-days: 14
