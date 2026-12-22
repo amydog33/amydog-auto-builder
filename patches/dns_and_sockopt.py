@@ -415,20 +415,6 @@ def patch_dns_and_wg_domain_v585():
                 "\t\t}\n"
                 "\t}\n"
                 "\n"
-                "\tlogDecision(s.ctx, domain, domainRules, clientNames)\n"
-                "\n"
-                "\tif len(clients) == 0 {\n"
-                "\t\tif len(s.clients) > 0 {\n"
-                "\t\t\tclients = append(clients, s.clients[0])\n"
-                "\t\t\tclientNames = append(clientNames, s.clients[0].Name())\n"
-                "\t\t\terrors.LogWarning(s.ctx, \"domain \", domain, \" will use the first DNS: \", clientNames)\n"
-                "\t\t} else {\n"
-                "\t\t\terrors.LogError(s.ctx, \"no DNS clients available for domain \", domain, \" and no default clients configured\")\n"
-                "\t\t}\n"
-                "\t}\n"
-                "\n"
-                "\treturn clients\n"
-                "}\n"
             )
             if old_sort not in dcode:
                 raise RuntimeError(f"❌ [DNS/AntiPoison-V5.9.26] 未能在 {dns_go_path} 匹配 sortClients 锚点")
