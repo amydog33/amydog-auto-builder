@@ -1,6 +1,39 @@
+import hashlib
 import os
 
-from .common import install_go_file
+from .common import install_go_file, write_text_transaction
+
+
+def _patch_dns_sorter(path):
+    with open(path, encoding="utf-8") as f:
+        code = f.read()
+    start = "func (s *DNS) sortClients("
+    end = "func logDecision("
+    clients = "\tclients                []*Client\n"
+    plan = "\tclientPlan             dnsClientPlan\n"
+    if plan not in code:
+        if code.count(start) != 1 or code.count(end) != 1 or code.count(clients) != 1:
+            raise RuntimeError(f"[DNS/Sort] {path} 缺少唯一的 DNS 客户端或排序函数锚点")
+        # Match the complete, LF-normalized function up to (but excluding)
+        # logDecision. Never silently replace a modified upstream policy.
+        a, b = code.index(start), code.index(end)
+        known_sorters = {
+            "e7b8aeeffbee34e6b3cb1ca8925b23e58c725a8f22f0d8ba7dc8d717baa0559a": "sort",    # v26.11.9
+            "e2431d5993559711798b2a2f0dc5f7f32fe5d6524e1df0adec7c9d94c4d38a4b": "sort",    # V5.9.71
+            "5d91e09b14a772a773e902d668c33329cb6559f5ba3ea822061acd398161275e": "slices",  # V5.9.72
+        }
+        digest = hashlib.sha256(code[a:b].encode()).hexdigest()
+        sorter = known_sorters.get(digest)
+        imports = f'\t"fmt"\n\t"{sorter}"\n'
+        if not sorter or code.count(imports) != 1:
+            raise RuntimeError(f"[DNS/Sort] {path} 排序逻辑或导入已变化，请核对上游版本 ({digest})")
+        code = (code[:a] + code[b:]).replace(imports, "", 1).replace(clients, clients + plan, 1)
+    elif code.count(clients + plan) != 1 or start in code or code.count(end) != 1:
+        raise RuntimeError(f"[DNS/Sort] {path} DNS 补丁不完整，请使用干净的上游源码")
+
+    for name in ("zz_dns_dedup.go", "zz_dns_dedup_test.go"):
+        install_go_file(f"app_dns/{name}", os.path.join(os.path.dirname(path), name))
+    write_text_transaction({path: code})
 
 
 def patch_dns_and_wg_domain_v585():
@@ -247,183 +280,11 @@ def patch_dns_and_wg_domain_v585():
                 f.write(ocode)
             print(f"  ✔ [WARP/Outbound-V5.8.5] 已为 {ob_path} 激活 WireGuard TCP 域名透传")
 
-    # D) app/dns/dns.go: DNS 客户端去重 (仅针对无 expectedIPs/unexpectedIPs 过滤差异的同地址服务器，消除多规则命中重复发包) + 命中无过滤专属规则默认阻断回退 (防 GFW 投毒与国内泄漏，同时完整兼容 TestMultiMatchPrioritizedDomain)
+    # D) DNS 客户端去重与回退策略在独立 Go 文件中维护。
     dns_go_path = os.path.join("app", "dns", "dns.go")
     if os.path.exists(dns_go_path):
-        with open(dns_go_path, "r", encoding="utf-8") as f:
-            dcode = f.read()
-        if "[DNS-ANTI-POISON-V5.9.26]" in dcode:
-            print(f"  ✔ [DNS/AntiPoison-V5.9.26] {dns_go_path} 已包含 DNS 去重与防投毒防泄漏补丁 (幂等跳过)")
-        else:
-            old_sort = (
-                "func (s *DNS) sortClients(domain string) []*Client {\n"
-                "\tclients := make([]*Client, 0, len(s.clients))\n"
-                "\tclientUsed := make([]bool, len(s.clients))\n"
-                "\tclientNames := make([]string, 0, len(s.clients))\n"
-                "\tdomainRules := []string{}\n\n"
-                "\t// Priority domain matching\n"
-                "\thasMatch := false\n"
-                "\tif s.domainMatcher != nil {\n"
-                "\t\tmatchSlice := s.domainMatcher.Match(strings.ToLower(domain))\n"
-                "\t\tsort.Slice(matchSlice, func(i, j int) bool {\n"
-                "\t\t\treturn matchSlice[i] < matchSlice[j]\n"
-                "\t\t})\n"
-                "\t\tfor _, match := range matchSlice {\n"
-                "\t\t\tinfo := s.matcherInfos[match]\n"
-                "\t\t\tclient := s.clients[info.clientIdx]\n"
-                "\t\t\tdomainRule := info.domainRule\n"
-                '\t\t\tdomainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, info.clientIdx))\n'
-                "\t\t\tif clientUsed[info.clientIdx] {\n"
-                "\t\t\t\tcontinue\n"
-                "\t\t\t}\n"
-                "\t\t\tclientUsed[info.clientIdx] = true\n"
-                "\t\t\tclients = append(clients, client)\n"
-                "\t\t\tclientNames = append(clientNames, client.Name())\n"
-                "\t\t\thasMatch = true\n"
-                "\t\t\tif client.finalQuery {\n"
-                "\t\t\t\tlogDecision(s.ctx, domain, domainRules, clientNames)\n"
-                "\t\t\t\treturn clients\n"
-                "\t\t\t}\n"
-                "\t\t}\n"
-                "\t}\n\n"
-                "\tif !(s.disableFallback || s.disableFallbackIfMatch && hasMatch) {\n"
-                "\t\t// Default round-robin query\n"
-                "\t\tfor idx, client := range s.clients {\n"
-                "\t\t\tif clientUsed[idx] || client.skipFallback {\n"
-                "\t\t\t\tcontinue\n"
-                "\t\t\t}\n"
-                "\t\t\tclientUsed[idx] = true\n"
-                "\t\t\tclients = append(clients, client)\n"
-                "\t\t\tclientNames = append(clientNames, client.Name())\n"
-                "\t\t\tif client.finalQuery {\n"
-                "\t\t\t\tlogDecision(s.ctx, domain, domainRules, clientNames)\n"
-                "\t\t\t\treturn clients\n"
-                "\t\t\t}\n"
-                "\t\t}\n"
-                "\t}"
-            )
-            new_sort = (
-                "func (s *DNS) sortClients(domain string) []*Client {\n"
-                "\tclients := make([]*Client, 0, len(s.clients))\n"
-                "\tclientUsed := make([]bool, len(s.clients))\n"
-                "\ttype dnsClientDedupKey struct {\n"
-                "\t\tname, tag string\n"
-                "\t\tfinalQuery, checkSystem bool\n"
-                "\t\thasIPOption, ipv4, ipv6, fake bool\n"
-                "\t}\n"
-                "\t// [DNS-ANTI-POISON-V5.9.26] [DNS-DE-DUP-KEY-V5.9.71] Keep the common single-key case allocation-free; grow a pre-sized set only when a distinct key appears.\n"
-                "\tvar nameUsed map[dnsClientDedupKey]struct{}\n"
-                "\tvar firstDedupKey dnsClientDedupKey\n"
-                "\thasDedupKey := false\n"
-                "\tdnsDedupKey := func(c *Client) dnsClientDedupKey {\n"
-                "\t\tkey := dnsClientDedupKey{name: c.Name(), tag: c.tag, finalQuery: c.finalQuery, checkSystem: c.checkSystem}\n"
-                "\t\tif c.ipOption != nil {\n"
-                "\t\t\tkey.hasIPOption = true\n"
-                "\t\t\tkey.ipv4 = c.ipOption.IPv4Enable\n"
-                "\t\t\tkey.ipv6 = c.ipOption.IPv6Enable\n"
-                "\t\t\tkey.fake = c.ipOption.FakeEnable\n"
-                "\t\t}\n"
-                "\t\treturn key\n"
-                "\t}\n"
-                "\tclientNames := make([]string, 0, len(s.clients))\n"
-                "\tdomainRules := []string{}\n"
-                "\n"
-                "\t// Priority domain matching\n"
-                "\thasMatch := false\n"
-                "\tmatchedUnfiltered := false\n"
-                "\tif s.domainMatcher != nil {\n"
-                "\t\tmatchSlice := s.domainMatcher.Match(strings.ToLower(domain))\n"
-                "\t\tsort.Slice(matchSlice, func(i, j int) bool {\n"
-                "\t\t\treturn matchSlice[i] < matchSlice[j]\n"
-                "\t\t})\n"
-                "\t\tfor _, match := range matchSlice {\n"
-                "\t\t\tinfo := s.matcherInfos[match]\n"
-                "\t\t\tclient := s.clients[info.clientIdx]\n"
-                "\t\t\tdomainRule := info.domainRule\n"
-                "\t\t\tdomainRules = append(domainRules, fmt.Sprintf(\"%s(DNS idx:%d)\", domainRule, info.clientIdx))\n"
-                "\t\t\tunfiltered := client.expectedIPs == nil && client.unexpectedIPs == nil\n"
-                "\t\t\tdedupKey := dnsDedupKey(client)\n"
-                "\t\t\tduplicate := false\n"
-                "\t\t\tif unfiltered {\n"
-                "\t\t\t\tif nameUsed != nil {\n"
-                "\t\t\t\t\t_, duplicate = nameUsed[dedupKey]\n"
-                "\t\t\t\t} else {\n"
-                "\t\t\t\t\tduplicate = hasDedupKey && firstDedupKey == dedupKey\n"
-                "\t\t\t\t}\n"
-                "\t\t\t}\n"
-                "\t\t\tif clientUsed[info.clientIdx] || duplicate {\n"
-                "\t\t\t\tcontinue\n"
-                "\t\t\t}\n"
-                "\t\t\tclientUsed[info.clientIdx] = true\n"
-                "\t\t\tif unfiltered {\n"
-                "\t\t\t\tif nameUsed != nil {\n"
-                "\t\t\t\t\tnameUsed[dedupKey] = struct{}{}\n"
-                "\t\t\t\t} else if !hasDedupKey {\n"
-                "\t\t\t\t\tfirstDedupKey, hasDedupKey = dedupKey, true\n"
-                "\t\t\t\t} else if firstDedupKey != dedupKey {\n"
-                "\t\t\t\t\tnameUsed = make(map[dnsClientDedupKey]struct{}, len(s.clients))\n"
-                "\t\t\t\t\tnameUsed[firstDedupKey] = struct{}{}\n"
-                "\t\t\t\t\tnameUsed[dedupKey] = struct{}{}\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tmatchedUnfiltered = true\n"
-                "\t\t\t}\n"
-                "\t\t\tclients = append(clients, client)\n"
-                "\t\t\tclientNames = append(clientNames, client.Name())\n"
-                "\t\t\thasMatch = true\n"
-                "\t\t\tif client.finalQuery {\n"
-                "\t\t\t\tlogDecision(s.ctx, domain, domainRules, clientNames)\n"
-                "\t\t\t\treturn clients\n"
-                "\t\t\t}\n"
-                "\t\t}\n"
-                "\t}\n"
-                "\n"
-                "\t// [DNS-ANTI-POISON-V5.9.20] 命中无 IP 过滤的专属 DNS 时默认阻断回退至国内 DNS，同时保留 expectedIPs 测试场景的回退链\n"
-                "\tif !(s.disableFallback || matchedUnfiltered || (s.disableFallbackIfMatch && hasMatch)) {\n"
-                "\t\t// Default round-robin query\n"
-                "\t\tfor idx, client := range s.clients {\n"
-                "\t\t\tunfiltered := client.expectedIPs == nil && client.unexpectedIPs == nil\n"
-                "\t\t\tdedupKey := dnsDedupKey(client)\n"
-                "\t\t\tduplicate := false\n"
-                "\t\t\tif unfiltered {\n"
-                "\t\t\t\tif nameUsed != nil {\n"
-                "\t\t\t\t\t_, duplicate = nameUsed[dedupKey]\n"
-                "\t\t\t\t} else {\n"
-                "\t\t\t\t\tduplicate = hasDedupKey && firstDedupKey == dedupKey\n"
-                "\t\t\t\t}\n"
-                "\t\t\t}\n"
-                "\t\t\tif clientUsed[idx] || duplicate || client.skipFallback {\n"
-                "\t\t\t\tcontinue\n"
-                "\t\t\t}\n"
-                "\t\t\tclientUsed[idx] = true\n"
-                "\t\t\tif unfiltered {\n"
-                "\t\t\t\tif nameUsed != nil {\n"
-                "\t\t\t\t\tnameUsed[dedupKey] = struct{}{}\n"
-                "\t\t\t\t} else if !hasDedupKey {\n"
-                "\t\t\t\t\tfirstDedupKey, hasDedupKey = dedupKey, true\n"
-                "\t\t\t\t} else if firstDedupKey != dedupKey {\n"
-                "\t\t\t\t\tnameUsed = make(map[dnsClientDedupKey]struct{}, len(s.clients))\n"
-                "\t\t\t\t\tnameUsed[firstDedupKey] = struct{}{}\n"
-                "\t\t\t\t\tnameUsed[dedupKey] = struct{}{}\n"
-                "\t\t\t\t}\n"
-                "\t\t\t}\n"
-                "\t\t\tclients = append(clients, client)\n"
-                "\t\t\tclientNames = append(clientNames, client.Name())\n"
-                "\t\t\tif client.finalQuery {\n"
-                "\t\t\t\tlogDecision(s.ctx, domain, domainRules, clientNames)\n"
-                "\t\t\t\treturn clients\n"
-                "\t\t\t}\n"
-                "\t\t}\n"
-                "\t}\n"
-                "\n"
-            )
-            if old_sort not in dcode:
-                raise RuntimeError(f"❌ [DNS/AntiPoison-V5.9.26] 未能在 {dns_go_path} 匹配 sortClients 锚点")
-            dcode = dcode.replace(old_sort, new_sort, 1)
-            with open(dns_go_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(dcode)
-            print(f"  ✔ [DNS/AntiPoison-V5.9.26] 已为 {dns_go_path} 注入 DNS 同名去重与防投毒防泄漏补丁")
-
-        install_go_file("app_dns/zz_dns_dedup_test.go", os.path.join("app", "dns", "zz_dns_dedup_test.go"))
+        _patch_dns_sorter(dns_go_path)
+        print("  ✔ [DNS/Sort-V5.9.73] 已安装按实例去重、回退顺序与按需调试日志")
 
     # E) app/dns/nameserver_cached.go: 借鉴 Xray-core 上游主线 DoChan+WithoutCancel Singleflight 隔离 + sing-box 1.14 仅正向过期缓存 0ms 乐观返回并后台异步刷新
     nc_path = os.path.join("app", "dns", "nameserver_cached.go")

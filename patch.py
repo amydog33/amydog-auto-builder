@@ -9,7 +9,7 @@ CI / 本地用法（在 Xray-core 源码根目录执行）：
 import os
 import sys
 
-PATCH_VERSION = "V5.9.71"
+PATCH_VERSION = "V5.9.73"
 BUILD_PROFILES = ("stable", "high-throughput", "weak-network")
 PROFILE_LABELS = {
     "stable": "Windows-Stable",
@@ -59,7 +59,7 @@ def main():
 
 
 def apply_build_profile_label(profile):
-    """Embed the selected profile in \`xray version\` output."""
+    """Embed the selected profile in `xray version` output."""
     path = os.path.join("core", "core.go")
     if not os.path.exists(path):
         raise RuntimeError(f"Missing Xray version source: {path}")
