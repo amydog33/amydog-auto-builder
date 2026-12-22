@@ -1,4 +1,4 @@
-name: Build Windows Profile
+name: Build Custom Xray
 
 on:
   push:
