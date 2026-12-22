@@ -10,6 +10,12 @@ import os
 import sys
 
 PATCH_VERSION = "V5.9.68"
+BUILD_PROFILES = ("stable", "high-throughput", "weak-network")
+PROFILE_LABELS = {
+    "stable": "Windows-Stable",
+    "high-throughput": "Windows-HighThroughput",
+    "weak-network": "Windows-WeakNetwork",
+}
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
@@ -26,7 +32,14 @@ from patches.warp_suite import patch_warp_suite
 
 
 def main():
-    print(f">>> [Patch {PATCH_VERSION}] 开始应用模块化加速、防CF限流、全协议兼容与激进调优补丁...")
+    profile = os.environ.get("XRAY_BUILD_PROFILE", "stable").strip().lower()
+    if profile not in BUILD_PROFILES:
+        raise SystemExit(
+            f"Unsupported XRAY_BUILD_PROFILE={profile!r}; choose one of: "
+            + ", ".join(BUILD_PROFILES)
+        )
+
+    print(f">>> [Patch {PATCH_VERSION}/{profile}] 开始应用 Windows 核心补丁...")
     apply_core_tls_and_transport_patches()
     apply_vpngate_patches()
     patch_warp_suite(
@@ -38,10 +51,33 @@ def main():
         enable_udpbuf=True,
         enable_obfs=True,
     )
-    patch_dns_and_wg_domain_v585()
+    patch_dns_and_sockopt_v585()
     patch_wg_sockopt_v595()
-    patch_xray_lightweight_tcp_v581()
-    print(f"🎉 Xray 核心所有定制补丁注入完成！({PATCH_VERSION}) 请执行编译即可。")
+    patch_xray_lightweight_tcp_v581(profile)
+    apply_build_profile_label(profile)
+    print(f"🎉 Xray 核心补丁注入完成！({PATCH_VERSION}/{profile}) 请执行 Windows 编译。")
+
+
+def apply_build_profile_label(profile):
+    """Embed the selected profile in \`xray version\` output."""
+    path = os.path.join("core", "core.go")
+    if not os.path.exists(path):
+        raise RuntimeError(f"Missing Xray version source: {path}")
+
+    import re
+
+    label = PROFILE_LABELS[profile]
+    with open(path, "r", encoding="utf-8") as f:
+        code = f.read()
+
+    pattern = r'(?m)^(\s*build\s*=\s*)"Custom(?:-[^"]+)?"(?:\s*// \[CUSTOM-WINDOWS-PROFILE\])?\s*$'
+    replacement = rf'\1"Custom-{PATCH_VERSION}-{label}" // [CUSTOM-WINDOWS-PROFILE]'
+    code, count = re.subn(pattern, replacement, code, count=1)
+    if count != 1:
+        raise RuntimeError(f"Could not set Windows profile label in {path}")
+
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(code)
 
 
 if __name__ == "__main__":
