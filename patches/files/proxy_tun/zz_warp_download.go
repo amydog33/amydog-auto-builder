@@ -26,10 +26,10 @@ type warpActivity struct {
 
 // c.mu protects all fields. limit == 0 leaves upstream window handling intact.
 type warpDownload struct {
-	id, previous  uint64
-	since, peakAt time.Time
-	peak          int64
-	sample, limit int32
+	id, previous        uint64
+	since, last, peakAt time.Time
+	peak                int64
+	sample, limit, held int32
 }
 
 // Called only on completion of an active open. The unscaled SYN did not ACK
@@ -45,12 +45,21 @@ func (c *tcpConn) resetDownload() {
 	if c.download.limit == 0 {
 		return
 	}
-	// Retain the advertised right edge. Invalidate samples from the old path.
+	// Roaming visits connections individually. Another connection may have
+	// already resumed and recorded a sample on the new path.
+	if id := c.download.id; id != 0 {
+		s := &c.stack.streams
+		s.mu.Lock()
+		for i, a := range s.flows {
+			if a.id == id {
+				s.flows[i] = warpActivity{}
+				break
+			}
+		}
+		s.mu.Unlock()
+	}
+	// downloadWindow still honors all space previously offered to the peer.
 	c.download = warpDownload{limit: warpInitialDownload}
-	s := &c.stack.streams
-	s.mu.Lock()
-	clear(s.flows[:])
-	s.mu.Unlock()
 }
 
 // Only ever lock in the order connection -> tracker. Nothing here references
@@ -82,7 +91,7 @@ func (s *warpStreams) active(d *warpDownload, now time.Time, age time.Duration) 
 
 // Measure accepted bytes, never duplicate packets or a backlog released by
 // a repaired gap. lastRxAt is the existing receive timestamp, under c.mu.
-func (c *tcpConn) sampleDownload(size int, contiguous bool) {
+func (c *tcpConn) sampleDownload(size int, advancing bool) {
 	d := &c.download
 	if d.limit == 0 || size == 0 {
 		return
@@ -95,19 +104,37 @@ func (c *tcpConn) sampleDownload(size int, contiguous bool) {
 	base = min(max(base, 20*time.Millisecond), time.Second)
 	s := &c.stack.streams
 	total := s.total.Add(uint64(size))
-	span := now.Sub(d.since)
-	if !contiguous || d.since.IsZero() || span > max(base, 120*time.Millisecond) {
-		d.since, d.previous, d.sample = now, total, 0
+	// A slow but uninterrupted transfer may take several RTTs to deliver
+	// 24 KiB. Detect pauses between arrivals, not since the sample began.
+	gap := now.Sub(d.last)
+	if !d.last.IsZero() && gap > max(4*base, time.Second) {
+		c.resetDownload()
+	}
+	d.last = now
+	// A window-limited sender can be silent for a full RTT plus jitter.
+	if d.since.IsZero() || gap > max(2*base, 120*time.Millisecond) {
+		d.since, d.previous, d.sample, d.held = now, total, 0, int32(c.rcvHeldBytes)
 		return
 	}
-	d.sample += int32(size)
-	if d.sample < 24<<10 {
+	// A burst drained in one scheduler turn has no useful delivery interval.
+	// Keep the bytes for the next timed sample instead of doubling per 24 KiB.
+	d.sample = min(c.window, d.sample+int32(size))
+	span := now.Sub(d.since)
+	if !advancing || d.sample < 24<<10 || span < time.Millisecond {
+		return
+	}
+	// A later hole can still be open when the previous one is filled. Use
+	// the smaller of fresh arrivals and cumulative ACK progress. This also
+	// excludes data queued before the sample and released by a repair.
+	pending := max(int32(c.rcvHeldBytes)-d.held, 0)
+	ready := d.sample - pending
+	if ready < 24<<10 {
 		return
 	}
 	// Include interleaved traffic before sharing the bandwidth-delay product.
 	// Bound the contribution of other flows and discount compressed arrivals.
-	delivered := min(total-d.previous, uint64(len(s.flows))*uint64(d.sample))
-	bdp := int64(delivered) * int64(base) / int64(max(span, time.Millisecond))
+	delivered := min(total-d.previous-uint64(pending), uint64(len(s.flows))*uint64(ready))
+	bdp := int64(delivered) * int64(base) / int64(span)
 	if bdp > d.peak || now.Sub(d.peakAt) > 2*base {
 		d.peak, d.peakAt = bdp, now
 	}
@@ -122,7 +149,7 @@ func (c *tcpConn) sampleDownload(size int, contiguous bool) {
 	}
 	// One compressed receive batch cannot open the full remote window.
 	d.limit = max(warpInitialDownload, int32(min(goal, int64(c.window), 2*int64(d.limit))))
-	d.since, d.previous, d.sample = now, total, 0
+	d.since, d.previous, d.sample, d.held = now, total, 0, int32(c.rcvHeldBytes)
 }
 
 func (c *tcpConn) downloadTarget() int32 {

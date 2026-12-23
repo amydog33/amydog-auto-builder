@@ -2,12 +2,19 @@
 
 ## Windows profile build and release
 
-- 固定上游：XTLS/Xray-core `v26.12.22`；当前补丁版本：`V5.9.77`；目标平台：Windows amd64。
+- 固定上游：XTLS/Xray-core `v26.12.22`；当前补丁版本：`V5.9.78`；目标平台：Windows amd64。
 - `main` 是公共补丁源码、测试和构建逻辑的唯一维护位置。构建使用 [v26.12.22 对应的上游提交](https://github.com/XTLS/Xray-core/commit/cb0b20ee851d7fd68a903756b0c6ae3cd6486349)，校验三份产物的上游提交、`main` 提交和补丁指纹。
 - `windows-stable-v5968`、`windows-high-throughput-v5968`、`windows-weak-network-v5968` 只保留 profile 对应的触发工作流；它们调用 `main` 上的统一构建工作流，不维护补丁副本。
-- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.12.22-v5.9.77`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
+- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.12.22-v5.9.78`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
 - Release 必须包含三份带 profile 后缀的 ZIP 和三份 `.sha256` 文件。SHA-256 sidecar 需要与 ZIP 实际摘要一致。
 - 旧 staging 分支 `windows-tcp-profiles-v5968` 的构建工作流已停用，不用于发布。
+
+## V5.9.78 HighThroughput：WireGuard TCP 乱序重组与接收窗口修复
+
+- 远端轻量栈收到跨越已有乱序片段的较长报文时，保留之前收到的内容，补入中间缺口和新增尾部，更新 SACK 范围。普通顺序收包不走合并分支。
+- 开启动态窗口的连接按首次接收的字节数和累计 ACK 前进量中较小的一项采样。每次至少 24 KiB、间隔至少 1 ms；不把重复段或以前暂存的数据当作新到流量。连续慢速收包按相邻包的间隔判断停顿。
+- 空闲超过 1 秒和 4 倍基准 RTT 两者中的较大值时，下次收到新数据重置估算，保留已经通告给对端的窗口右边界。切网时每条连接只清理自己的活跃记录。
+- 离线回归：在打好补丁的上游根目录运行 `go test -count=1 -run '^TestWARPTCP' ./proxy/tun`。HighThroughput 专项覆盖重复和重叠数据、序号回绕、满队列、连续乱序下 ACK 的窗口字段和空闲复用。测试不衡量真实站点的加载时间。
 
 ## V5.9.77 HighThroughput：WireGuard 并发下载
 

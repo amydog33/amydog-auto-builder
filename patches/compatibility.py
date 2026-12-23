@@ -97,8 +97,11 @@ def verify_outputs(profile, label):
             f"tcpGiveUpTicks    = {settings['give_up_minutes']} * tcpMinuteTicks",
             *(f"warpRemote{k} = {v}\n" for k, v in constants.items()))
     require("proxy/tun/stack.go", "registerWGTCPConn(c)", "streams warpStreams")
-    require("proxy/tun/tcp_lightweight.go", "c.startDownload()", "c.sampleDownload(size, !now)",
-            "c.downloadWindow(max(c.window-c.rcvLen, 0))", "c.rcvAdvertised < c.downloadTarget()/2", "c.resetDownload()")
+    require("proxy/tun/tcp_lightweight.go", "c.startDownload()", "c.sampleDownload(int(c.rcvHeldBytes-heldBefore), false)",
+            "fresh := (c.rcvNxt - seq) - (heldBefore - c.rcvHeldBytes)", "c.sampleDownload(int(fresh), true)",
+            "c.downloadWindow(max(c.window-c.rcvLen, 0))", "c.rcvAdvertised < c.downloadTarget()/2", "c.resetDownload()",
+            'warpRemoteBuildProfile == "high-throughput" && c.stack.stamps && over > c.rcvHeld[i].data.Len()',
+            "c.holdOverlap(i, seq, payload)")
     require("proxy/tun/stack_test.go", "synctest.Test(t, checkTCPLargeSegment)", "int32(r.ack-acked) < s.window/4")
     require("app/dns/dns.go", "clientPlan             dnsClientPlan", ("func (s *DNS) sortClients(", 0))
     require("app/dns/nameserver_cached.go", "!cache.serveStale && err == nil && len(ips) > 0 && ttl > -86400",
@@ -166,8 +169,8 @@ def verify_outputs(profile, label):
     require("transport/internet/finalmask/noise/config.go", "wrapped.(*noiseConn).path = dialer.UDPPath")
     require("transport/internet/finalmask/noise/conn.go", "c.generation = c.path.Generation")
     templates = list(Path(FILES_DIR).glob("*/*.go"))
-    if len(templates) != 30:
-        raise RuntimeError(f"Expected 30 Go templates for {label}, found {len(templates)}")
+    if len(templates) != 32:
+        raise RuntimeError(f"Expected 32 Go templates for {label}, found {len(templates)}")
     for file in templates:
         dest = Path(TEMPLATES[file.parent.name]) / file.name
         if dest.read_text(encoding="utf-8") != file.read_text(encoding="utf-8"):

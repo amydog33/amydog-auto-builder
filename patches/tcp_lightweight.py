@@ -366,6 +366,16 @@ func (c *tcpConn) heldBlock(i int) [2]uint32 {
 	}""",
         ),
         (
+            "\t\tif over := int32(seq + uint32(len(payload)) - c.rcvHeld[i].seq); over > 0 {\n"
+            "\t\t\tif int(over) >= len(payload) {",
+            "\t\tif over := int32(seq + uint32(len(payload)) - c.rcvHeld[i].seq); over > 0 {\n"
+            '\t\t\tif warpRemoteBuildProfile == "high-throughput" && c.stack.stamps && over > c.rcvHeld[i].data.Len() {\n'
+            "\t\t\t\tc.holdOverlap(i, seq, payload)\n"
+            "\t\t\t\treturn\n"
+            "\t\t\t}\n"
+            "\t\t\tif int(over) >= len(payload) {",
+        ),
+        (
             "\t// as much memory as it carries: the room that is left counts bytes, and a thousand tiny segments in pooled\n"
             "\t// buffers would take two megabytes\n"
             "\tb := buf.FromBytes(slices.Clone(payload))",
@@ -478,8 +488,21 @@ func (q *tcpSendCursor) take(parts [][]byte, size int) ([][]byte, int) {
             "\twindow := c.downloadWindow(max(c.window-c.rcvLen, 0))",
         ),
         (
-            "\tc.rcvLen += int32(size)\n\tc.rcvNxt += uint32(size)",
-            "\tc.sampleDownload(size, !now)\n\tc.rcvLen += int32(size)\n\tc.rcvNxt += uint32(size)",
+            "\tnow := len(c.rcvHeld) > 0",
+            "\theldBefore := c.rcvHeldBytes\n\tnow := len(c.rcvHeld) > 0",
+        ),
+        (
+            "\t\tc.hold(seq, payload)",
+            "\t\tc.hold(seq, payload)\n"
+            "\t\tc.sampleDownload(int(c.rcvHeldBytes-heldBefore), false)",
+        ),
+        (
+            "\tif fin = fin || c.rcvEnds && c.rcvNxt == c.rcvEnd; fin {",
+            "\t// Count each byte at first acceptance. The ACK also advances over bytes\n"
+            "\t// sampled when held, including any overlap with the incoming payload.\n"
+            "\tfresh := (c.rcvNxt - seq) - (heldBefore - c.rcvHeldBytes)\n"
+            "\tc.sampleDownload(int(fresh), true)\n"
+            "\tif fin = fin || c.rcvEnds && c.rcvNxt == c.rcvEnd; fin {",
         ),
         (
             "c.rcvAcked != c.rcvNxt || c.rcvAdvertised < c.window/2",
@@ -801,7 +824,7 @@ func checkTCPLargeSegment(t *testing.T) {"""
     ])
     write_text_transaction({tcplw_path: code, stack_path: st_code, test_path: test_code})
     install_go_file("proxy_tun/zz_warp_speed_test.go", speed_test_path)
-    for name in ("zz_warp_download.go", "zz_warp_download_test.go"):
+    for name in ("zz_warp_download.go", "zz_warp_download_test.go", "zz_warp_reassembly.go", "zz_warp_reassembly_test.go"):
         install_go_file(f"proxy_tun/{name}", os.path.join(os.path.dirname(tcplw_path), name))
     print(
         f"  ✔ [WARP/TCPLW-V5.9.68/{profile}] 已升级 {tcplw_path} & {stack_path} "

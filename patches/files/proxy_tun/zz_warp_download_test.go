@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -112,9 +113,10 @@ func TestWARPTCPDownloadSharing(t *testing.T) {
 	if a.download.limit != solo {
 		t.Fatal("idle competitor still counted")
 	}
+	a.lastRxAt = start.Add(620 * time.Millisecond)
 	a.sampleDownload(1<<20, false)
-	if a.download.limit != solo || a.download.sample != 0 {
-		t.Fatal("gap inflated estimate")
+	if a.download.limit != solo || a.download.sample != 1<<20 {
+		t.Fatal("gap changed the window or discarded the pending sample")
 	}
 	a.resetDownload()
 	if a.download != (warpDownload{limit: warpInitialDownload}) {
@@ -144,5 +146,171 @@ func TestWARPTCPDownloadConcurrent(t *testing.T) {
 	wg.Wait()
 	if other.active(new(warpDownload), time.Now(), time.Second) != 1 {
 		t.Fatal("shared state across tunnels")
+	}
+}
+
+func TestWARPTCPDownloadContinuousSlowSample(t *testing.T) {
+	c := &tcpConn{stack: &stack{}, window: tcpLargeWindow, minRTT: 120 * time.Millisecond,
+		download: warpDownload{limit: warpInitialDownload}, lastRxAt: time.Unix(10, 0)}
+	c.sampleDownload(1200, true)
+	for range 3 {
+		c.lastRxAt = c.lastRxAt.Add(50 * time.Millisecond)
+		c.sampleDownload(8<<10, true)
+	}
+	// Individual gaps are short even though 24 KiB takes longer than one RTT.
+	if c.download.id == 0 || c.download.peak != (24<<10)*120/150 {
+		t.Fatalf("continuous download ignored: id=%d peak=%d", c.download.id, c.download.peak)
+	}
+}
+
+func TestWARPTCPDownloadBatchTiming(t *testing.T) {
+	c := &tcpConn{stack: &stack{}, window: tcpLargeWindow, minRTT: 240 * time.Millisecond,
+		download: warpDownload{limit: warpInitialDownload}, lastRxAt: time.Unix(10, 0)}
+	for range 55 {
+		c.sampleDownload(1228, true)
+	}
+	if c.download.limit != warpInitialDownload || c.download.peak != 0 {
+		t.Fatalf("one timestamp produced window=%d peak=%d", c.download.limit, c.download.peak)
+	}
+	c.lastRxAt = c.lastRxAt.Add(20 * time.Millisecond)
+	c.sampleDownload(1228, true)
+	if c.download.limit != 2*warpInitialDownload || c.download.peak != 55*1228*12 {
+		t.Fatalf("timed delivery lost: window=%d peak=%d", c.download.limit, c.download.peak)
+	}
+}
+
+func TestWARPTCPDownloadIdleReuse(t *testing.T) {
+	c := &tcpConn{stack: &stack{}, window: tcpLargeWindow, rcvShift: tcpWindowShift, minRTT: 120 * time.Millisecond,
+		download: warpDownload{limit: warpInitialDownload}, lastRxAt: time.Unix(10, 0)}
+	c.sampleDownload(1200, true)
+	for range 4 {
+		c.lastRxAt = c.lastRxAt.Add(3 * time.Millisecond)
+		c.sampleDownload(24<<10, true)
+	}
+	c.rcvAdvertised = c.downloadWindow(c.window)
+	if c.rcvAdvertised <= warpInitialDownload {
+		t.Fatal("expected a grown window")
+	}
+	c.lastRxAt = c.lastRxAt.Add(10 * time.Second)
+	c.sampleDownload(1024, true)
+	if c.download.limit != warpInitialDownload || c.download.peak != 0 {
+		t.Fatalf("reused stale estimate: window=%d peak=%d", c.download.limit, c.download.peak)
+	}
+	c.rcvNxt += 1024
+	if got := c.downloadWindow(c.window); got != c.rcvAdvertised-1024 {
+		t.Fatalf("after idle: advertised %d, previous promise %d", got, c.rcvAdvertised-1024)
+	}
+}
+
+func TestWARPTCPDownloadResetIsolation(t *testing.T) {
+	s := &stack{}
+	now := time.Unix(10, 0)
+	a := &tcpConn{stack: s, download: warpDownload{limit: warpInitialDownload}}
+	b := &tcpConn{stack: s, download: warpDownload{limit: warpInitialDownload}}
+	s.streams.active(&a.download, now, time.Second)
+	s.streams.active(&b.download, now, time.Second)
+	a.resetDownload()
+	if got := s.streams.active(new(warpDownload), now, time.Second); got != 2 {
+		t.Fatalf("reset of A should leave B and the new stream active: got %d", got)
+	}
+}
+
+func TestWARPTCPDownloadBurstAcrossRTT(t *testing.T) {
+	c := &tcpConn{stack: &stack{}, window: tcpLargeWindow, minRTT: 240 * time.Millisecond,
+		download: warpDownload{limit: warpInitialDownload}, lastRxAt: time.Unix(10, 0)}
+	// A single receive batch almost fills the initial window. The next
+	// window arrives one RTT later with a small amount of jitter.
+	for range 56 {
+		c.sampleDownload(1228, true)
+	}
+	c.lastRxAt = c.lastRxAt.Add(245 * time.Millisecond)
+	c.sampleDownload(1228, true)
+	if c.download.limit <= warpInitialDownload || c.download.peak != 56*1228*240/245 {
+		t.Fatalf("spaced bursts: window=%d peak=%d", c.download.limit, c.download.peak)
+	}
+}
+
+func TestWARPTCPDownloadReorderedACK(t *testing.T) {
+	if warpRemoteBuildProfile != "high-throughput" {
+		t.Skip("HighThroughput active receive window")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		c, packets := warpRecoveryConn(t)
+		c.rcvShift = tcpWindowShift
+		c.startDownload()
+		base := c.rcvNxt
+		p := make([]byte, 1200)
+		for range 24 {
+			start := c.rcvNxt
+			for _, seq := range []uint32{start + 1200, start} {
+				c.input(segment{seq: seq, ack: c.sndUna, flags: tcpAck, window: 65535, payload: p})
+				time.Sleep(time.Millisecond) // virtual clock
+			}
+		}
+		h := (*packets)[len(*packets)-1][c.ipSize:]
+		ack := binary.BigEndian.Uint32(h[8:]) - base
+		win := int32(binary.BigEndian.Uint16(h[14:])) << c.rcvShift
+		if ack != 57600 || c.rcvLen != 57600 || c.stack.streams.total.Load() != 57600 || win != 4*warpInitialDownload {
+			t.Fatalf("ACK=%d readable=%d measured=%d wire window=%d", ack, c.rcvLen, c.stack.streams.total.Load(), win)
+		}
+		if c.download.peak != 1200*240 {
+			t.Fatalf("rate distorted by reordering: peak=%d", c.download.peak)
+		}
+	})
+}
+
+func TestWARPTCPDownloadMovingGap(t *testing.T) {
+	if warpRemoteBuildProfile != "high-throughput" {
+		t.Skip("HighThroughput active receive window")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		c, _ := warpRecoveryConn(t)
+		c.rcvShift = tcpWindowShift
+		c.startDownload()
+		base := c.rcvNxt
+		add := func(offset uint32) {
+			c.input(segment{seq: base + 1200*offset, ack: c.sndUna, flags: tcpAck, window: 65535, payload: make([]byte, 1200)})
+			time.Sleep(time.Millisecond) // virtual clock
+		}
+		// Always one segment queued beyond the next hole. Every other packet
+		// advances the cumulative ACK by two segments.
+		add(1)
+		for i := uint32(0); i < 48; i += 2 {
+			add(i + 3)
+			add(i)
+		}
+		if c.rcvNxt-base != 57600 || c.rcvHeldBytes != 1200 || c.rcvAdvertised <= warpInitialDownload {
+			t.Fatalf("moving gap: ACK=%d held=%d window=%d", c.rcvNxt-base, c.rcvHeldBytes, c.rcvAdvertised)
+		}
+		// Filling part of a single large gap must not give us credit for all
+		// the queued bytes, even when the cumulative ACK moves slightly.
+		b, _ := warpRecoveryConn(t)
+		b.rcvShift = tcpWindowShift
+		b.startDownload()
+		for i := uint32(2); i < 40; i++ {
+			b.input(segment{seq: b.rcvNxt + i*1200, ack: b.sndUna, flags: tcpAck, window: 65535, payload: make([]byte, 1200)})
+			time.Sleep(time.Millisecond)
+		}
+		b.input(segment{seq: b.rcvNxt, ack: b.sndUna, flags: tcpAck, window: 65535, payload: make([]byte, 1200)})
+		if b.download.peak != 0 || b.rcvAdvertised != warpInitialDownload {
+			t.Fatalf("counted undeliverable data: peak=%d window=%d", b.download.peak, b.rcvAdvertised)
+		}
+	})
+}
+
+func TestWARPTCPDownloadGapAccounting(t *testing.T) {
+	if warpRemoteBuildProfile != "high-throughput" {
+		t.Skip("HighThroughput active receive window")
+	}
+	c, _ := warpRecoveryConn(t)
+	c.rcvShift = tcpWindowShift
+	c.startDownload()
+	base := c.rcvNxt
+	for _, r := range [][3]int{{800, 1400, 600}, {800, 1400, 600}, {800, 1600, 800},
+		{1800, 2600, 1600}, {1100, 2000, 1800}, {0, 1200, 2600}, {2400, 3000, 3000}} {
+		c.input(segment{seq: base + uint32(r[0]), ack: c.sndUna, flags: tcpAck, window: 65535, payload: make([]byte, r[1]-r[0])})
+		if got := c.stack.streams.total.Load(); got != uint64(r[2]) {
+			t.Fatalf("after [%d,%d): counted %d unique bytes, want %d", r[0], r[1], got, r[2])
+		}
 	}
 }
