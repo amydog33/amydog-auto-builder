@@ -169,6 +169,7 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
             "\tlostTicks int\n"
             "\tlingered  bool\n"
             "\tlastRxAt time.Time\n"
+            "\tdownload warpDownload\n"
             "\trcvHeldBytes uint32\n"
             "\tminRTT time.Duration\n"
             "\tundo warpLossUndo\n"
@@ -469,6 +470,22 @@ func (q *tcpSendCursor) take(parts [][]byte, size int) ([][]byte, int) {
         (soft_loss_original, soft_loss_replacement),
         (rto_original, rto_replacement),
         (
+            "\t\t\tc.opened = nil\n\t\t\tc.sendAck()",
+            "\t\t\tc.opened = nil\n\t\t\tc.startDownload()\n\t\t\tc.sendAck()",
+        ),
+        (
+            "\twindow := max(c.window-c.rcvLen, 0)",
+            "\twindow := c.downloadWindow(max(c.window-c.rcvLen, 0))",
+        ),
+        (
+            "\tc.rcvLen += int32(size)\n\tc.rcvNxt += uint32(size)",
+            "\tc.sampleDownload(size, !now)\n\tc.rcvLen += int32(size)\n\tc.rcvNxt += uint32(size)",
+        ),
+        (
+            "c.rcvAcked != c.rcvNxt || c.rcvAdvertised < c.window/2",
+            "c.rcvAcked != c.rcvNxt || c.rcvAdvertised < c.downloadTarget()/2",
+        ),
+        (
             "\tlimit := min(c.sndWnd, uint32(c.window))\n\tenough := limit / 2",
             "\tlimit := min(c.sndWnd, uint32(c.window))\n\tenough := min(limit/4, 16*uint32(c.mss))",
         ),
@@ -650,6 +667,7 @@ func wakeStalledWGTCPConns() {
 		// A sample spanning a path change cannot establish the new minimum RTT.
 		if c.stack.stamps {
 			c.minRTT, c.timedAt = 0, time.Time{}
+			c.resetDownload()
 		}
 		if c.err == nil && c.sndUna != c.sndNxt && c.retransmits <= 4 {
 			// 出站/建连中连接：恢复起步窗口并立刻重传，换口后无需慢爬
@@ -747,6 +765,16 @@ func wakeStalledWGTCPConns() {
             raise RuntimeError(f"❌ [WARP/TCPLW-V5.9.10] 未能在 {stack_path} 匹配唯一入站 TCP 接纳锚点")
         st_code = st_code.replace(old_in, new_in, 1)
 
+    opening = "\topening atomic.Int32"
+    tracked = opening + "\n\tstreams warpStreams"
+    if already_patched:
+        if st_code.count(tracked) != 1:
+            raise RuntimeError(f"{stack_path}: missing download tracker")
+    elif st_code.count(opening) != 1 or "warpStreams" in st_code:
+        raise RuntimeError(f"{stack_path}: unexpected TCP opening counter or download tracker")
+    else:
+        st_code = st_code.replace(opening, tracked, 1)
+
     speed_test_path = os.path.join(os.path.dirname(tcplw_path), "zz_warp_speed_test.go")
     if os.path.exists(speed_test_path):
         with open(speed_test_path, "r", encoding="utf-8") as f:
@@ -773,6 +801,8 @@ func checkTCPLargeSegment(t *testing.T) {"""
     ])
     write_text_transaction({tcplw_path: code, stack_path: st_code, test_path: test_code})
     install_go_file("proxy_tun/zz_warp_speed_test.go", speed_test_path)
+    for name in ("zz_warp_download.go", "zz_warp_download_test.go"):
+        install_go_file(f"proxy_tun/{name}", os.path.join(os.path.dirname(tcplw_path), name))
     print(
         f"  ✔ [WARP/TCPLW-V5.9.68/{profile}] 已升级 {tcplw_path} & {stack_path} "
         f"({applied} 处, remote window={settings['window']}, "
