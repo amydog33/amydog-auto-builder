@@ -5,12 +5,67 @@ from .common import checked_rewrite, install_go_file, write_text_transaction
 
 
 def apply_core_tls_and_transport_patches():
-    # Keep upstream certificate verification and configuration validation intact.
+    # Allow outbound TLS nodes without pinnedPeerCertSha256, verifyPeerCertByName,
+    # ECH, or custom certificates to connect while keeping those checks and DNS/MITM strict.
+    tls_cfg_path = "transport/internet/tls/config.go"
+    tls_cfg_pairs = [
+        (
+            "type RandCarrier struct {\n"
+            "\tConfig               *tls.Config\n"
+            "\tRootCAs              *x509.CertPool\n"
+            "\tVerifyPeerCertByName []string\n"
+            "\tPinnedPeerCertSha256 [][]byte\n"
+            "}",
+            "type RandCarrier struct {\n"
+            "\tConfig               *tls.Config\n"
+            "\tRootCAs              *x509.CertPool\n"
+            "\tVerifyPeerCertByName []string\n"
+            "\tPinnedPeerCertSha256 [][]byte\n"
+            "\tAllowUnpinnedTLS     bool\n"
+            "}",
+        ),
+        (
+            "\trandCarrier := &RandCarrier{\n"
+            "\t\tRootCAs:              root,\n"
+            "\t\tVerifyPeerCertByName: slices.Clone(c.VerifyPeerCertByName),\n"
+            "\t\tPinnedPeerCertSha256: c.PinnedPeerCertSha256,\n"
+            "\t}",
+            "\trandCarrier := &RandCarrier{\n"
+            "\t\tRootCAs:              root,\n"
+            "\t\tVerifyPeerCertByName: slices.Clone(c.VerifyPeerCertByName),\n"
+            "\t\tPinnedPeerCertSha256: c.PinnedPeerCertSha256,\n"
+            "\t\tAllowUnpinnedTLS:     len(c.VerifyPeerCertByName) == 0 && len(c.PinnedPeerCertSha256) == 0 && len(c.EchConfigList) == 0 && len(c.EchServerKeys) == 0 && len(c.Certificate) == 0,\n"
+            "\t}",
+        ),
+        (
+            "func WithDestination(dest net.Destination) Option {\n"
+            "\treturn func(config *tls.Config) {\n"
+            "\t\tif config.ServerName == \"\" {\n"
+            "\t\t\tconfig.ServerName = dest.Address.String()\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}",
+            "func WithDestination(dest net.Destination) Option {\n"
+            "\treturn func(config *tls.Config) {\n"
+            "\t\tif config.ServerName == \"\" {\n"
+            "\t\t\tconfig.ServerName = dest.Address.String()\n"
+            "\t\t}\n"
+            "\t\t// [ALLOW-UNPINNED-TLS] Outbound transports call WithDestination; allow TLS nodes\n"
+            "\t\t// without pinnedPeerCertSha256/verifyPeerCertByName/ECH/custom certs to connect.\n"
+            "\t\tif r, ok := config.Rand.(*RandCarrier); ok && r.AllowUnpinnedTLS {\n"
+            "\t\t\tconfig.InsecureSkipVerify = true\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}",
+        ),
+    ]
+    tls_cfg_updated = checked_rewrite(tls_cfg_path, tls_cfg_pairs)
     path = "transport/internet/tls/tls.go"
     clients = ("tlsConn := tls.Client(c, config)", "utlsConn := utls.UClient(c, copyConfig(config), *fingerprint)")
     updated = checked_rewrite(path, [(line, "c = WrapRecordFragment(c)\n\t" + line) for line in clients])
     install_go_file("transport_tls/record_fragment.go", "transport/internet/tls/record_fragment.go")
-    write_text_transaction({path: updated})
+    write_text_transaction({tls_cfg_path: tls_cfg_updated, path: updated})
+    print("  ✔ [TLS Unpinned] 已放行无固定证书/无 verifyPeerCertByName/无 ECH 的出站 TLS 节点 (保留固定证书/ECH/DNS/MITM 校验)")
 
     # 4. gRPC BDP 4MB/16MB 窗口扩张
     # =========================================================================

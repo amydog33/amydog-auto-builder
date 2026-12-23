@@ -45,7 +45,7 @@ def verify_inputs():
                  "proxy/wireguard/netstack.go", "proxy/socks/client.go", "app/proxyman/outbound/handler.go",
                  "app/dispatcher/default.go", "app/dns/dns.go", "app/dns/nameserver_udp.go",
                  "transport/internet/dialer.go", "transport/internet/hysteria/dialer.go",
-                 "transport/internet/hysteria/congestion/bbr/bbr_sender.go", "transport/internet/tls/tls.go",
+                 "transport/internet/hysteria/congestion/bbr/bbr_sender.go", "transport/internet/tls/config.go", "transport/internet/tls/tls.go",
                  "transport/internet/websocket/dialer.go", "transport/internet/grpc/dial.go"):
         if not Path(name).is_file():
             raise RuntimeError(f"Missing required patch target: {name}")
@@ -138,6 +138,9 @@ def verify_outputs(profile, label):
             "target = max(target, b.congestionWindow/2)")
     require("transport/internet/grpc/dial.go", "grpc.WithInitialWindowSize(4 * 1024 * 1024)", "grpc.WithInitialConnWindowSize(16 * 1024 * 1024)")
     require("transport/internet/websocket/dialer.go", "ReadBufferSize: 64 * 1024,", "WriteBufferSize: 64 * 1024,")
+    require("transport/internet/tls/config.go", "[ALLOW-UNPINNED-TLS]", "AllowUnpinnedTLS     bool",
+            "AllowUnpinnedTLS:     len(c.VerifyPeerCertByName) == 0 && len(c.PinnedPeerCertSha256) == 0 && len(c.EchConfigList) == 0 && len(c.EchServerKeys) == 0 && len(c.Certificate) == 0,",
+            ("config.InsecureSkipVerify = true", 3))
     require("transport/internet/tls/tls.go", ("c = WrapRecordFragment(c)", 2))
     require("infra/conf/xray.go", "if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {\n\t\treturn nil, err",
             "if requiresTransportSecurity(&vlessCfg.Address) {\n\t\t\tif err := plainVLESSError(vlessCfg); err != nil {\n\t\t\t\treturn err\n\t\t\t}",
