@@ -2,11 +2,13 @@
 package tun
 
 import (
+    "bytes"
     "context"
     "encoding/binary"
     "io"
     "net/netip"
     "testing"
+    "testing/synctest"
     "time"
 
     "github.com/xtls/xray-core/common/buf"
@@ -235,6 +237,396 @@ func TestWARPTCPRemoteSingleReorderedSACKDoesNotHalveCwnd(t *testing.T) {
     }
     if !c.recovering || c.cwnd != wantCwnd {
         t.Fatalf("expected configured SACK loss recovery: recovering=%v cwnd=%d want=%d", c.recovering, c.cwnd, wantCwnd)
+    }
+}
+
+// Established remote endpoint, including a measured RTT. Start near both the
+// sequence and timestamp wrap points so comparisons must use serial arithmetic.
+func warpRecoveryConn(t *testing.T) (*tcpConn, *[][]byte) {
+    t.Helper()
+    var packets [][]byte
+    l := newLink()
+    l.out = func(p []byte) { packets = append(packets, p) }
+    s := &stack{mtu: 1280, window: tcpLargeWindow, stamps: true, tun: l}
+    f := flow{src: netip.MustParseAddrPort("192.0.2.1:443"), dst: netip.MustParseAddrPort("192.0.2.2:12345")}
+    c := newTCPConn(s, f)
+    c.synchronize(segment{seq: ^uint32(0)-1800, window: 65535, options: []byte{4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0}})
+    c.sndUna = ^uint32(0) - 1500
+    c.sndBase, c.sndNxt, c.rcvAcked = c.sndUna, c.sndUna, c.rcvNxt
+    c.established = true
+    c.stampBase = 7 - uint32(time.Since(tcpStarted)/time.Millisecond)
+    c.timedAt = time.Now().Add(-240 * time.Millisecond)
+    c.clocked()
+    t.Cleanup(func() {
+        c.mu.Lock()
+        defer c.mu.Unlock()
+        c.abort(io.ErrClosedPipe)
+        c.rcvQueue = buf.ReleaseMulti(c.rcvQueue)
+    })
+    return c, &packets
+}
+
+func warpSACK(from, to uint32) []byte {
+    return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32([]byte{1, 1, 5, 10}, from), to)
+}
+
+func TestWARPTCPFirstACKUndo(t *testing.T) {
+    for _, scenario := range []string{"reordered", "real", "late", "missing", "stale", "future", "duplicate-ts", "more-loss", "retry", "no-timestamps", "partial", "fin", "no-rtt"} {
+        t.Run(scenario, func(t *testing.T) {
+            synctest.Test(t, func(t *testing.T) {
+                c, packets := warpRecoveryConn(t)
+                if scenario == "no-timestamps" { c.stamps = false }
+                una, mss := c.sndUna, uint32(c.mss)
+                c.sndQueue = buf.MergeBytes(nil, make([]byte, 10*c.mss))
+                c.sndNxt += 10*mss
+                c.cwnd = 32*mss // application limited: no normal window growth
+                oldCwnd, oldThresh := c.cwnd, c.ssthresh
+                c.acknowledge(segment{ack: una, window: 65535, options: warpSACK(una+mss, una+5*mss)})
+                if len(*packets) != 1 || !c.recovering || c.cwnd >= oldCwnd || binary.BigEndian.Uint32((*packets)[0][24:]) != una {
+                    t.Fatalf("first hole not repaired immediately: packets=%d cwnd=%d", len(*packets), c.cwnd)
+                }
+                echo := c.stampSent - 240
+                ack := una + 5*mss
+                switch scenario {
+                case "real": echo = c.stampSent
+                case "late": time.Sleep(130 * time.Millisecond)
+                case "stale": echo -= 5000
+                case "future": echo = c.stampSent + 1
+                case "no-rtt": c.minRTT = 0
+                case "partial": ack = una + mss/2
+                case "retry": c.retransmit(una, una+mss)
+                }
+                opts := binary.BigEndian.AppendUint32([]byte{1, 1, 8, 10, 0, 0, 0, 1}, echo)
+                if scenario == "missing" { opts = nil }
+                if scenario == "duplicate-ts" { opts = append([]byte{1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0}, opts...) }
+                if scenario == "more-loss" { opts = append(opts, warpSACK(ack+mss, ack+3*mss)...) }
+                s := segment{ack: ack, window: 65535, options: opts, flags: tcpAck}
+                if scenario == "fin" { s.flags |= tcpFin }
+                c.acknowledge(s)
+                if scenario == "reordered" {
+                    if c.recovering || c.cwnd != oldCwnd || c.ssthresh != oldThresh {
+                        t.Fatalf("spurious reduction persisted: cwnd=%d ssthresh=%d", c.cwnd, c.ssthresh)
+                    }
+                } else if !c.recovering || c.ssthresh == oldThresh {
+                    t.Fatal("ambiguous ACK undid congestion response")
+                }
+                if c.undo.cwnd != 0 { t.Fatal("undo available after first advancing ACK") }
+                if scenario == "more-loss" {
+                    if len(*packets) != 2 || binary.BigEndian.Uint32((*packets)[1][24:]) != ack {
+                        t.Fatal("new SACK hole was not repaired")
+                    }
+                } else if scenario != "retry" {
+                    for i := uint32(6); i <= 10; i++ {
+                        c.acknowledge(segment{ack: una+i*mss, window: 65535})
+                    }
+                    if len(*packets) != 1 { t.Fatalf("partial ACKs triggered %d extra sends", len(*packets)-1) }
+                }
+            })
+        })
+    }
+}
+
+func TestWARPTCPRecoveryTail(t *testing.T) {
+    for _, mode := range []string{"tail", "zero-window", "new-data", "closed", "two-left"} {
+        t.Run(mode, func(t *testing.T) {
+            synctest.Test(t, func(t *testing.T) {
+                c, packets := warpRecoveryConn(t)
+                una, mss := c.sndUna, uint32(c.mss)
+                c.sndQueue = buf.MergeBytes(nil, make([]byte, 7*c.mss))
+                c.sndNxt += 6*mss
+                if mode == "two-left" { c.sndNxt += mss }
+                ack := una + 5*mss
+                c.acknowledge(segment{ack: una, window: 65535, options: warpSACK(una+mss, ack)})
+                if c.undo.cwnd == 0 || len(*packets) != 1 { t.Fatal("missing initial SACK repair") }
+                if mode == "closed" {
+                    if err := c.Close(); err != nil { t.Fatal(err) }
+                    if c.undo.cwnd != 0 || !c.tailAt.IsZero() { t.Fatal("close retained recovery state") }
+                    return
+                }
+                if mode == "new-data" { c.sndNxt += mss; ack += mss }
+                s := segment{ack: ack, flags: tcpAck, window: 65535,
+                    options: binary.BigEndian.AppendUint32([]byte{1, 1, 8, 10, 0, 0, 0, 1}, c.stampSent-240)}
+                if mode == "zero-window" { s.window = 0 }
+                c.acknowledge(s)
+                c.acknowledge(s)
+                if mode == "tail" {
+                    if len(*packets) != 2 || binary.BigEndian.Uint32((*packets)[1][24:]) != ack || c.resent != c.sndNxt || !c.recovering {
+                        t.Fatal("expected a single rescue of the remaining tail after closing the gap")
+                    }
+                } else if len(*packets) != 1 { t.Fatal("speculative retransmit outside the original tail") }
+            })
+        })
+    }
+}
+
+func TestWARPTCPRecoveryFallback(t *testing.T) {
+    for _, mode := range []string{"no-sack", "local", "rto", "mtu"} {
+        t.Run(mode, func(t *testing.T) {
+            synctest.Test(t, func(t *testing.T) {
+                c, packets := warpRecoveryConn(t)
+                mss, una := uint32(c.mss), c.sndUna
+                c.sndQueue = buf.MergeBytes(nil, make([]byte, 12*c.mss))
+                c.sndNxt += 12*mss
+                switch mode {
+                case "no-sack":
+                    c.sack = false
+                    for range 3 { c.acknowledge(segment{ack: una, window: 65535}) }
+                case "local":
+                    c.stack.stamps, c.stamps = false, false
+                    c.acknowledge(segment{ack: una, window: 65535, options: warpSACK(una+mss, una+5*mss)})
+                    mss *= 5
+                default:
+                    c.acknowledge(segment{ack: una, window: 65535, options: warpSACK(una+mss, una+5*mss)})
+                    if mode == "mtu" {
+                        c.shrink(una, 1100)
+                    } else {
+                        c.stalled = c.retransmitTicks-1
+                        c.tick()
+                    }
+                    if c.undo.cwnd != 0 || c.lost != c.sndNxt || len(*packets) < 2 { t.Fatal("lost explicit recovery range") }
+                    return
+                }
+                c.acknowledge(segment{ack: una+mss, window: 65535})
+                if len(*packets) != 2 || binary.BigEndian.Uint32((*packets)[1][24:]) != una+mss {
+                    t.Fatal("fallback partial ACK did not trigger retransmission")
+                }
+            })
+        })
+    }
+}
+
+func TestWARPTCPRecoveryHoles(t *testing.T) {
+    for _, mode := range []string{"ack", "timeout", "split-buffer", "resume", "mtu"} {
+        t.Run(mode, func(t *testing.T) {
+            synctest.Test(t, func(t *testing.T) {
+                c, packets := warpRecoveryConn(t)
+                una, m := c.sndUna, uint32(c.mss)
+                data := make([]byte, 12*c.mss)
+                for i := range data { data[i] = byte(i*19+i/257) }
+                for i := 0; i < len(data); i += c.mss {
+                    p := data[i:i+c.mss]
+                    if mode == "split-buffer" && i == 5*c.mss {
+                        c.sndQueue = append(c.sndQueue, buf.FromBytes(p[:11]))
+                        p = p[11:]
+                    }
+                    c.sndQueue = append(c.sndQueue, buf.FromBytes(p))
+                }
+                // Two gaps, one on each side of sequence wrap. The final SACK
+                // is extended past the recovery point by a later write.
+                sack := func(start, end uint32) {
+                    c.acknowledge(segment{ack: una, window: 65535, flags: tcpAck, options: warpSACK(una+start*m, una+end*m)})
+                }
+                c.sndNxt = una+8*m
+                sack(1, 5)
+                c.sndNxt += 4*m
+                sack(6, 9)
+                sack(6, 9)
+                sack(8, 12)
+                check := func(sent [][]byte) {
+                    t.Helper()
+                    offset := 0
+                    for _, p := range sent {
+                        seq := binary.BigEndian.Uint32(p[c.ipSize+4:])
+                        payload := p[c.ipSize+4*int(p[c.ipSize+12]>>4):]
+                        end := offset+len(payload)
+                        if seq != una+uint32(offset) || len(payload) == 0 || end > 6*c.mss || (offset < c.mss && end > c.mss) || !bytes.Equal(payload, data[offset:end]) {
+                            t.Fatalf("wrong retransmission: offset=%d length=%d", seq-una, len(payload))
+                        }
+                        offset = end
+                        if offset == c.mss { offset = 5*c.mss }
+                    }
+                    if offset != 6*c.mss { t.Fatalf("incomplete recovery: offset=%d", offset) }
+                }
+                check(*packets)
+                count := len(*packets)
+                if !c.recovering || len(c.sacked) != 2 || c.resent != una+6*m || c.flight() != 2*m || c.undo.cwnd != 0 {
+                    t.Fatal("duplicate or overlapping SACK changed the repair range")
+                }
+                if mode == "mtu" {
+                    c.shrink(una, 1100)
+                    if c.lost != c.sndNxt || c.mss >= int(m) || len(*packets) != count+1 { t.Fatal("PMTU recovery did not take precedence") }
+                    return
+                }
+                if mode == "timeout" || mode == "split-buffer" {
+                    ticks := c.retransmitTicks
+                    c.stalled = ticks-1
+                    c.tick()
+                    if c.retransmits != 1 || c.retransmitTicks != 2*ticks || c.tailProbed { t.Fatal("RTO skipped or backoff lost") }
+                    // WeakNetwork retries only one MSS before the first ACK.
+                    if warpRemoteRTOFloorMSS == 0 && len(*packets) != count+1 { t.Fatal("exceeded timeout window") }
+                    c.acknowledge(segment{ack: una+5*m, flags: tcpAck, window: 65535})
+                    check((*packets)[count:])
+                    return
+                }
+                original := c.sndNxt
+                if mode == "resume" {
+                    if _, err := c.Write([]byte{1, 2, 3}); err != nil { t.Fatal(err) }
+                    count++
+                }
+                c.mu.Lock()
+                defer c.mu.Unlock()
+                c.acknowledge(segment{ack: una+5*m, flags: tcpAck, window: 65535})
+                if !c.recovering || len(c.sacked) != 1 || c.resent != una+6*m || len(*packets) != count { t.Fatal("partial ACK repeated a repair") }
+                c.acknowledge(segment{ack: original, flags: tcpAck, window: 65535})
+                if c.recovering || len(c.sacked) != 0 || c.sndUna != original || len(*packets) != count { t.Fatal("recovery did not end cleanly") }
+                if mode == "resume" && c.flight() != 3 { t.Fatal("lost track of the next write") }
+            })
+        })
+    }
+}
+
+func TestWARPTCPRoamingRTT(t *testing.T) {
+    for _, mode := range []string{"idle", "in-flight", "recovering"} {
+        t.Run(mode, func(t *testing.T) {
+            c, packets := warpRecoveryConn(t)
+            una, mss := c.sndUna, uint32(c.mss)
+            if mode != "idle" {
+                c.sndQueue = buf.MergeBytes(nil, make([]byte, 6*c.mss))
+                c.sndNxt += 6*mss
+                c.timed, c.timedAt = c.sndNxt, time.Now().Add(-200*time.Millisecond)
+                if mode == "recovering" {
+                    c.acknowledge(segment{ack: una, window: 65535, options: warpSACK(una+mss, una+5*mss)})
+                    if c.undo.cwnd == 0 { t.Fatal("missing pre-roam recovery state") }
+                }
+            }
+            count := len(*packets)
+            registerWGTCPConn(c)
+            defer unregisterWGTCPConn(c)
+            wakeStalledWGTCPConns()
+            c.mu.Lock()
+            defer c.mu.Unlock()
+            if mode != "idle" {
+                if len(*packets) != count+1 || binary.BigEndian.Uint32((*packets)[count][24:]) != una {
+                    t.Fatal("roaming did not repair the outstanding head")
+                }
+                c.acknowledge(segment{ack: c.sndNxt, window: 65535, flags: tcpAck})
+            }
+            if c.minRTT != 0 || c.undo.cwnd != 0 || !c.tailAt.IsZero() {
+                t.Fatal("recovery reused evidence from the previous path")
+            }
+        })
+    }
+}
+
+func TestWARPTCPHeldSACKAndReuse(t *testing.T) {
+    for _, stamps := range []bool{true, false} {
+        c, packets := warpRecoveryConn(t)
+        c.stamps = stamps
+        base := c.rcvNxt
+        p := bytes.Repeat([]byte{42}, 1200)
+        c.hold(base+1200, p)
+        pooled := c.rcvHeld[0].data
+        c.hold(base+1200, p) // duplicate
+        c.hold(base+3600, p)
+        c.sendAck()
+        lastSACK := func() []byte {
+            packet := (*packets)[len(*packets)-1]
+            start := c.ipSize + tcpHeaderSize
+            if stamps { start += tcpStamps }
+            return packet[start:]
+        }
+        want := append(warpSACK(base+3600, base+4800), warpSACK(base+1200, base+2400)[4:]...)
+        want[3] = 18
+        if !bytes.Equal(lastSACK(), want) { t.Fatalf("wrong SACK order: %x", lastSACK()) }
+        c.hold(base+2300, bytes.Repeat([]byte{42}, 1400)) // both ends overlap
+        c.sendAck()
+        if c.rcvHeldBytes != 3600 || !bytes.Equal(lastSACK(), warpSACK(base+1200, base+4800)) {
+            t.Fatalf("merged SACK=%x held=%d", lastSACK(), c.rcvHeldBytes)
+        }
+        clear(p)
+        c.receive(segment{seq: base, payload: p})
+        if c.rcvHeldBytes != 0 || len(c.rcvHeld) != 0 || pooled.Cap() != 0 { t.Fatal("held buffer not released") }
+        got := make([]byte, 4800)
+        if n, err := c.Read(got); n != len(got) || err != nil || !bytes.Equal(got, append(p, bytes.Repeat([]byte{42}, 3600)...)) {
+            t.Fatalf("corrupt reassembly: read %d, %v", n, err)
+        }
+    }
+}
+
+func TestWARPTCPHeldPoolLimit(t *testing.T) {
+    c, _ := warpRecoveryConn(t)
+    p := make([]byte, 1200)
+    for i := range 257 { c.hold(c.rcvNxt+uint32((i+1)*len(p)), p) }
+    c.hold(c.rcvNxt+1, p[:1])
+    first := c.rcvHeld[1].data
+    if c.rcvHeld[0].data.Cap() != 1 || first.Cap() != 2048 || c.rcvHeld[257].data.Cap() != 1200 {
+        t.Fatal("unexpected small packet, pool or overflow capacity")
+    }
+    c.abort(io.ErrClosedPipe)
+    if first.Cap() != 0 || c.rcvHeldBytes != 0 || len(c.rcvHeld) != 0 { t.Fatal("abort retained held data") }
+}
+
+func TestWARPTCPTailProbe(t *testing.T) {
+    for _, mode := range []string{"ack", "lost-probe", "zero-window", "isolated", "no-sack", "no-ts", "local", "fin", "jitter", "due", "new-data"} {
+        t.Run(mode, func(t *testing.T) {
+            synctest.Test(t, func(t *testing.T) {
+                c, packets := warpRecoveryConn(t)
+                c.rttvar = 0
+                if mode == "jitter" { c.rttvar = 100*time.Millisecond }
+                c.retransmitTicks = c.answerTicks()
+                if mode == "no-sack" { c.sack = false }
+                if mode == "no-ts" { c.stamps = false }
+                if mode == "local" { c.stack.stamps = false }
+                size := 2*c.mss
+                if mode == "isolated" { size = c.mss }
+                if _, err := c.Write(make([]byte, size)); err != nil { t.Fatal(err) }
+                // tick() runs on a separate goroutine even with a virtual clock.
+                c.mu.Lock()
+                defer c.mu.Unlock()
+                advance := func(d time.Duration) {
+                    c.mu.Unlock()
+                    time.Sleep(d)
+                    c.mu.Lock()
+                }
+                advance(240*time.Millisecond)
+                if mode == "isolated" {
+                    if !c.tailAt.IsZero() { t.Fatal("isolated segment armed a probe") }
+                    return
+                }
+                window := uint16(65535)
+                if mode == "zero-window" { window = 0 }
+                c.acknowledge(segment{ack: c.sndUna+uint32(c.mss), window: window})
+                if mode == "fin" { c.sndFin = true }
+                before, ticks := c.cwnd, c.retransmitTicks
+                advance(220*time.Millisecond)
+                if len(*packets) != 2 { t.Fatal("probe sent before two RTTs") }
+                if mode == "due" { c.stalled = ticks-1 }
+                advance(50*time.Millisecond)
+                if mode == "due" {
+                    if c.tailProbed || len(*packets) != 3 || c.retransmits != 1 || c.retransmitTicks != 2*ticks {
+                        t.Fatal("probe preempted a due RTO")
+                    }
+                    return
+                }
+                if warpRemoteBuildProfile != "high-throughput" || (mode != "ack" && mode != "lost-probe" && mode != "new-data") {
+                    if len(*packets) != 2 || c.tailProbed { t.Fatal("ineligible flight was probed") }
+                    return
+                }
+                if len(*packets) != 3 || !c.tailProbed || c.cwnd != before || c.retransmits != 0 ||
+                    binary.BigEndian.Uint32((*packets)[2][24:]) != c.sndUna {
+                    t.Fatal("expected a single probe of the final unacknowledged segment")
+                }
+                advance(240*time.Millisecond)
+                if len(*packets) != 3 { t.Fatal("RTO fired before probe ACK could return") }
+                if mode == "new-data" {
+                    end := c.sndNxt
+                    c.mu.Unlock()
+                    _, err := c.Write([]byte{1})
+                    c.mu.Lock()
+                    if err != nil { t.Fatal(err) }
+                    c.acknowledge(segment{ack: end, window: window})
+                    if c.tailProbed || c.sndUna == c.sndNxt { t.Fatal("probe state leaked into the next flight") }
+                    return
+                }
+                if mode == "ack" { c.acknowledge(segment{ack: c.sndNxt, window: window}) }
+                advance(200*time.Millisecond)
+                if mode == "ack" {
+                    if len(*packets) != 3 || c.tailProbed || !c.tailAt.IsZero() { t.Fatal("probe not cleared") }
+                } else if len(*packets) != 4 || c.retransmits != 1 || c.retransmitTicks != 2*ticks || !c.recovering {
+                    t.Fatal("lost probe did not fall back to normal timeout and backoff")
+                }
+            })
+        })
     }
 }
 

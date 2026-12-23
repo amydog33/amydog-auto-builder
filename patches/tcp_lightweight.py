@@ -169,6 +169,12 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
             "\tlostTicks int\n"
             "\tlingered  bool\n"
             "\tlastRxAt time.Time\n"
+            "\trcvHeldBytes uint32\n"
+            "\tminRTT time.Duration\n"
+            "\tundo warpLossUndo\n"
+            "\ttailAt time.Time\n"
+            "\ttailSeq uint32\n"
+            "\ttailProbed bool\n"
             "}",
         ),
         (
@@ -183,10 +189,43 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
         ),
         (growth_original, growth_replacement),
         (
+            "\tif acked != 0 {\n\t\tc.sndUna = s.ack",
+            "\tif acked != 0 {\n"
+            """		// If the ACK drains the last SACK block and leaves just the tail of
+		// the original flight, no later segment can expose that loss. Allow
+		// one rescue via resend(), even if the first gap was reordering.
+		if c.recovering && c.stack.stamps && c.sack && !c.sndFin && !c.sending &&
+			c.sndNxt == c.recover && s.ack != c.sndNxt && c.sndNxt-s.ack <= min(uint32(c.mss), window) &&
+			int32(s.ack-c.resent) >= 0 && len(c.sacked) != 0 && c.sacked[len(c.sacked)-1][1] == s.ack {
+			c.lost, c.undo.cwnd = c.sndNxt, 0
+		} else if c.undo.cwnd != 0 {
+			// Only the first advancing ACK can disprove this retransmission.
+			c.undoReorderedLoss(s)
+		}
+"""
+            "\t\tif s.ack == c.sndNxt || c.tailProbed && int32(s.ack-c.tailSeq) >= 0 {\n"
+            "\t\t\tc.tailAt, c.tailProbed = time.Time{}, false\n"
+            "\t\t}\n"
+            "\t\tc.sndUna = s.ack",
+        ),
+        (
+            "\t\t\t// what was sent again has arrived, and what was sent before it has not: the next segment is lost as well\n"
+            "\t\t\tif end := c.sndUna + min(uint32(c.mss), c.recover-c.sndUna); int32(end-c.lost) > 0 {\n"
+            "\t\t\t\tc.lost = end\n"
+            "\t\t\t}",
+            "\t\t\t// With remote SACK, hole() already finds every gap before a reported block.\n"
+            "\t\t\t// Do not infer one more loss past it on each partial ACK. Keep RTO/PMTU lost intact.\n"
+            "\t\t\tif !c.stack.stamps || !c.sack {\n"
+            "\t\t\t\tif end := c.sndUna + min(uint32(c.mss), c.recover-c.sndUna); int32(end-c.lost) > 0 {\n"
+            "\t\t\t\t\tc.lost = end\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}",
+        ),
+        (
             "\tif !c.recovering && c.sndUna != c.sndNxt && (len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3) {",
             "\tlossSignal := len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3\n"
-            "\tif c.stack.stamps {\n"
-            "\t\t// [WARP-SPEED-V5.9.38] 大流量允许 >=3 个独立SACK空洞或 >=4*MSS 才减窗，彻底免疫 1~2 包批处理/UDP乱序误杀吞吐\n"
+            "\tif c.stack.stamps && !c.recovering {\n"
+            "\t\t// [WARP-SPEED-V5.9.38] 首次快速恢复沿用原有 SACK 区间及字节阈值。\n"
             "\t\tvar sackedBytes uint32\n"
             "\t\tfor _, b := range c.sacked {\n"
             "\t\t\tsackedBytes += b[1] - b[0]\n"
@@ -197,8 +236,99 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
             "\t\t\tlossSignal = (!c.sack && c.dupAcks >= 3) || len(c.sacked) >= 3 || sackedBytes >= 4*uint32(c.mss)\n"
             "\t\t}\n"
             "\t}\n"
+            "\tvar before warpLossUndo\n"
             "\tif !c.recovering && c.sndUna != c.sndNxt && lossSignal {",
         ),
+        (
+            "\t\tc.congested()\n\t\tc.lost = c.sndUna + min(uint32(c.mss), c.sndNxt-c.sndUna)",
+            """		if c.stack.stamps && c.stamps && c.sack && !c.sndFin && !c.tailProbed && c.retransmits == 0 &&
+			len(c.sacked) == 1 && c.sacked[0][0]-c.sndUna <= uint32(c.mss) {
+			before.cwnd, before.ssthresh = c.cwnd, c.ssthresh
+		}
+		c.congested()
+		c.lost = c.sndUna + min(uint32(c.mss), c.sndNxt-c.sndUna)
+		if c.stack.stamps && len(c.sacked) > 0 && int32(c.lost-c.sacked[0][0]) > 0 {
+			c.lost = c.sacked[0][0]
+		}""",
+        ),
+        (
+            "\n\t\tc.resend()\n\t}",
+            "\n\t\tc.resend()\n"
+            "\t\tif before.cwnd != 0 && c.resent == c.sacked[0][0] {\n"
+            "\t\t\tbefore.stamp = c.stampSent\n"
+            "\t\t\tc.undo = before\n"
+            "\t\t}\n"
+            "\t}",
+        ),
+        (
+            "\td := time.Since(c.timedAt)",
+            "\td := time.Since(c.timedAt)\n"
+            "\tif d > 0 && (c.minRTT == 0 || d < c.minRTT) {\n"
+            "\t\tc.minRTT = d\n"
+            "\t}",
+        ),
+        (
+            "\tc.sacked = slices.Replace(c.sacked, i, j, [2]uint32{start, end})",
+            "\tc.sacked = slices.Replace(c.sacked, i, j, [2]uint32{start, end})\n"
+            "\tif len(c.sacked) > 1 {\n\t\tc.undo.cwnd = 0\n\t}",
+        ),
+        (
+            "func (c *tcpConn) retransmit(seq, end uint32) {",
+            "func (c *tcpConn) retransmit(seq, end uint32) {\n"
+            "\t// Another retransmission (including RTO, PMTU or roaming) makes the ACK ambiguous.\n"
+            "\tc.undo.cwnd = 0\n\tc.tailAt = time.Time{}",
+        ),
+        (
+            "\t\tc.sndNxt += uint32(n)",
+            """		if warpRemoteBuildProfile == "high-throughput" && c.stack.stamps && c.stamps && c.sack {
+			c.tailAt = time.Time{}
+			if flags&tcpPsh != 0 && c.sndUna != c.sndNxt && !c.recovering && !c.tailProbed && c.retransmits == 0 {
+				c.tailSeq, c.tailAt = c.sndNxt, time.Now()
+			}
+		}
+		c.sndNxt += uint32(n)""",
+        ),
+        (
+            "\t\tif due {\n\t\t\tif c.retransmits++;",
+            "\t\tif !due && !c.tailAt.IsZero() {\n\t\t\tc.probeTail()\n\t\t}\n"
+            "\t\tif due {\n\t\t\tif c.retransmits++;",
+        ),
+        (
+            "\tvar room [4][2]uint32",
+            """	// Held segments are disjoint and sorted within one receive window. Equality
+	// of span and byte count proves there is a single block, even across wrap.
+	first, tail := c.rcvHeld[0].seq, c.rcvHeld[len(c.rcvHeld)-1]
+	if end := tail.seq + uint32(tail.data.Len()); end-first == c.rcvHeldBytes {
+		options := [12]byte{1, 1, 5, 10}
+		binary.BigEndian.PutUint32(options[4:], first)
+		binary.BigEndian.PutUint32(options[8:], end)
+		c.send(c.sndNxt, tcpAck, options[:], nil)
+		return
+	}
+	var room [4][2]uint32""",
+        ),
+        (
+            "\t// as much memory as it carries: the room that is left counts bytes, and a thousand tiny segments in pooled\n"
+            "\t// buffers would take two megabytes\n"
+            "\tb := buf.FromBytes(slices.Clone(payload))",
+            """	// Bound the extra space of the 2 KiB pool class to <256 KiB per connection.
+	// Tiny segments and long backlogs keep payload-sized allocations.
+	var b *buf.Buffer
+	if c.stack.stamps && len(c.rcvHeld) < 256 && len(payload) >= 1024 && len(payload) <= 1500 {
+		b = buf.NewWithSize(int32(len(payload)))
+		b.Write(payload)
+	} else {
+		b = buf.FromBytes(slices.Clone(payload))
+	}
+	c.rcvHeldBytes += uint32(b.Len())""",
+        ),
+        (
+            "\t\th.data.Release()\n\t\tc.rcvHeld = c.rcvHeld[1:]",
+            "\t\tc.rcvHeldBytes -= uint32(h.data.Len())\n"
+            "\t\th.data.Release()\n\t\tc.rcvHeld[0] = held{}\n\t\tc.rcvHeld = c.rcvHeld[1:]",
+        ),
+        ("\tc.rcvHeld = nil", "\tc.rcvHeld = nil\n\tc.rcvHeldBytes = 0\n\tc.undo, c.tailAt, c.tailProbed = warpLossUndo{}, time.Time{}, false"),
+        ("\tc.closed = true\n\tunread :=", "\tc.closed = true\n\tc.undo, c.tailAt, c.tailProbed = warpLossUndo{}, time.Time{}, false\n\tunread :="),
         (soft_loss_original, soft_loss_replacement),
         (rto_original, rto_replacement),
         (
@@ -277,6 +407,60 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
 
     wake_helper = """
 
+// A single SACK hole was retransmitted. Only that flight's first advancing
+// ACK may undo the loss response (conservative Eifel detection, RFC 3522).
+type warpLossUndo struct {
+	cwnd, ssthresh, stamp uint32
+}
+
+func (c *tcpConn) undoReorderedLoss(s segment) {
+	u := c.undo
+	c.undo = warpLossUndo{}
+	if !c.recovering || c.retransmits != 0 || c.sndFin || s.flags&tcpFin != 0 ||
+		len(c.sacked) != 1 || int32(s.ack-c.sacked[0][1]) < 0 || c.headAt.IsZero() ||
+		c.minRTT <= 0 || time.Since(c.headAt) >= c.minRTT/2 {
+		return
+	}
+	var echo uint32
+	for kind, value, o := nextOption(s.options); kind != 0; kind, value, o = nextOption(o) {
+		switch kind {
+		case 5: // A new gap or DSACK needs separate evidence.
+			return
+		case 8:
+			if len(value) != 8 || echo != 0 {
+				return
+			}
+			echo = binary.BigEndian.Uint32(value[4:])
+			if echo == 0 {
+				return
+			}
+		}
+	}
+	// TCP timestamps wrap. Reject absent, equal, later or stale echoes.
+	age := time.Duration(int32(u.stamp-echo)) * time.Millisecond
+	if echo == 0 || age <= 0 || age > 2*c.srtt+4*c.rttvar+tcpTick {
+		return
+	}
+	c.cwnd, c.ssthresh, c.recovering = u.cwnd, u.ssthresh, false
+}
+
+// Probe only the last segment of a multi-segment flight, after the ACKs for
+// its predecessors. Use the existing tick; a due RTO always takes precedence.
+func (c *tcpConn) probeTail() {
+	pending := c.sndNxt - c.sndUna
+	if !c.established || c.sending || c.closed || c.sndFin || c.recovering || c.tailProbed ||
+		c.retransmits != 0 || len(c.sacked) != 0 || c.sndUna != c.tailSeq || pending > uint32(c.mss) ||
+		pending > c.sndWnd || c.srtt <= 0 || c.retransmitTicks != c.answerTicks() ||
+		time.Since(c.tailAt) < c.srtt+max(c.srtt, 4*c.rttvar, tcpTick) {
+		return
+	}
+	// One probe until its end is acknowledged. Start the ordinary RTO from this
+	// transmission so its ACK has time to return. Never time an ambiguous ACK.
+	c.retransmit(c.sndUna, c.sndNxt)
+	c.tailSeq = c.sndNxt
+	c.tailProbed, c.stalled, c.timedAt = true, 0, time.Time{}
+}
+
 var (
 	wgTCPConnsMu   sync.Mutex
 	wgTCPConns     = map[*tcpConn]struct{}{}
@@ -326,6 +510,10 @@ func wakeStalledWGTCPConns() {
 	now := time.Now()
 	for _, c := range list {
 		c.mu.Lock()
+		// A sample spanning a path change cannot establish the new minimum RTT.
+		if c.stack.stamps {
+			c.minRTT, c.timedAt = 0, time.Time{}
+		}
 		if c.err == nil && c.sndUna != c.sndNxt && c.retransmits <= 4 {
 			// 出站/建连中连接：恢复起步窗口并立刻重传，换口后无需慢爬
 			c.stalled = 0

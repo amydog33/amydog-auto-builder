@@ -157,7 +157,7 @@ def verify_outputs(profile, label):
     require("transport/internet/finalmask/noise/conn.go", "c.generation = c.path.Generation")
     templates = list(Path(FILES_DIR).glob("*/*.go"))
     if len(templates) != 27:
-        raise RuntimeError(f"Expected 27 Go templates for V5.9.75, found {len(templates)}")
+        raise RuntimeError(f"Expected 27 Go templates for {label}, found {len(templates)}")
     for file in templates:
         dest = Path(TEMPLATES[file.parent.name]) / file.name
         if dest.read_text(encoding="utf-8") != file.read_text(encoding="utf-8"):
