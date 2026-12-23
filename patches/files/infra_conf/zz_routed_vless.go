@@ -2,6 +2,7 @@ package conf
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/errors"
@@ -20,7 +21,8 @@ func plainVLESSError(c *VLessOutboundConfig) error {
 	if a == nil || a.String() == "" || (a.Family().IsIP() && a.IP().IsUnspecified()) || c.Port == 0 {
 		return errors.New("invalid VLESS server address or port")
 	}
-	return errPublicPlainVLESS
+	errors.LogWarning(context.Background(), fmt.Sprintf("[VLESS-PLAIN] outbound %s:%d plain VLESS allowed without TLS", a.String(), c.Port))
+	return nil
 }
 
 func blockedVLESSOutbound(tag string) *configpb.OutboundHandlerConfig {

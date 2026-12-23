@@ -10,7 +10,6 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/infra/conf"
-	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/hysteria"
 	"github.com/xtls/xray-core/proxy/vless/outbound"
 	"github.com/xtls/xray-core/proxy/wireguard"
@@ -18,9 +17,11 @@ import (
 )
 
 const (
-	routeAux = `"routing":{"rules":[{"domain":["full:example.invalid"],"outboundTag":"aux"}]}`
-	plainAux = `{"tag":"aux","protocol":"vless","settings":{"address":"192.0.2.10","port":80,"id":"90fe7bba-7785-406b-8450-7355a8f29e37","encryption":"none"},"streamSettings":{"network":"ws"}}`
-	wgMain   = `{"tag":"proxy","protocol":"wireguard","settings":{"secretKey":"` +
+	routeAux  = `"routing":{"rules":[{"domain":["full:example.invalid"],"outboundTag":"aux"}]}`
+	plainAux  = `{"tag":"aux","protocol":"vless","settings":{"address":"192.0.2.10","port":81,"id":"90fe7bba-7785-406b-8450-7355a8f29e37","encryption":"none"},"streamSettings":{"network":"ws"}}`
+	plain80   = `{"tag":"aux","protocol":"vless","settings":{"address":"192.0.2.10","port":80,"id":"90fe7bba-7785-406b-8450-7355a8f29e37","encryption":"none"},"streamSettings":{"network":"ws"}}`
+	plain8080 = `{"tag":"aux","protocol":"vless","settings":{"address":"192.0.2.10","port":8080,"id":"90fe7bba-7785-406b-8450-7355a8f29e37","encryption":"none"},"streamSettings":{"network":"ws"}}`
+	wgMain    = `{"tag":"proxy","protocol":"wireguard","settings":{"secretKey":"` +
 		`0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","peers":[{"publicKey":"` +
 		`123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0","endpoint":"[2001:db8::2]:2048"}]}}`
 	hyMain = `{"tag":"proxy","protocol":"hysteria","settings":{"version":2,"address":"192.0.2.1","port":443},"streamSettings":{"network":"hysteria","security":"tls","hysteriaSettings":{"version":2,"auth":"test"}}}`
@@ -66,17 +67,11 @@ func TestRoutedVLESSIsolation(t *testing.T) {
 			if len(routing.Rule) != 1 || routing.Rule[0].GetTag() != "aux" {
 				t.Fatal("rule must still select aux")
 			}
-			if !proto.Equal(cfg.Outbound[2].SenderSettings, serial.ToTypedMessage(&proxyman.SenderConfig{})) {
-				t.Fatal("retained original sender settings")
+			if proto.Equal(cfg.Outbound[2].SenderSettings, serial.ToTypedMessage(&proxyman.SenderConfig{})) {
+				t.Fatal("plain VLESS outbound lost original sender settings")
 			}
-			p, err := cfg.Outbound[2].ProxySettings.GetInstance()
-			f, ok := p.(*freedom.Config)
-			if err != nil || !ok || len(f.Firewall) != 1 {
-				t.Fatal("missing blocking firewall")
-			}
-			r := f.Firewall[0]
-			if r.Action != freedom.RuleAction_Block || r.Delay == nil || r.Delay.Max != 0 || r.Delay.Min != 0 || len(r.Networks) != 0 || r.PortList != nil || len(r.Ip) != 0 {
-				t.Fatal("block must be immediate and unconditional")
+			if cfg.Outbound[2].ProxySettings.Type != serial.GetMessageType(&outbound.Config{}) {
+				t.Fatal("plain VLESS outbound must connect directly instead of being blocked")
 			}
 		})
 	}
@@ -88,16 +83,12 @@ func TestRoutedVLESSValidation(t *testing.T) {
 		outbounds     []string
 		want          string
 	}{
-		{"only", "", []string{plainAux}, "vless without TLS"},
-		{"default", routeAux, []string{plainAux, wgMain}, "vless without TLS"},
-		{"unreferenced", "", []string{wgMain, plainAux}, "vless without TLS"},
-		{"different tag", routeAux, []string{wgMain, strings.Replace(plainAux, `"aux"`, `"another"`, 1)}, "vless without TLS"},
-		{"untagged", routeAux, []string{wgMain, strings.Replace(plainAux, `"aux"`, `""`, 1)}, "vless without TLS"},
 		{"missing address", routeAux, []string{wgMain, strings.Replace(plainAux, `"address":"192.0.2.10",`, "", 1)}, "address or port"},
 		{"unspecified address", routeAux, []string{wgMain, strings.Replace(plainAux, "192.0.2.10", "::", 1)}, "address or port"},
-		{"missing port", routeAux, []string{wgMain, strings.Replace(plainAux, `"port":80,`, "", 1)}, "address or port"},
+		{"unspecified address port 80", "", []string{strings.Replace(plain80, "192.0.2.10", "::", 1)}, "address or port"},
+		{"missing port", routeAux, []string{wgMain, strings.Replace(plainAux, `"port":81,`, "", 1)}, "address or port"},
 		{"invalid transport", routeAux, []string{wgMain, strings.Replace(plainAux, `"ws"`, `"masque"`, 1)}, "masque transport"},
-		{"balancer tag only", strings.Replace(routeAux, "outboundTag", "balancerTag", 1), []string{wgMain, plainAux}, "vless without TLS"},
+		{"invalid transport port 80", "", []string{strings.Replace(plain80, `"ws"`, `"masque"`, 1)}, "masque transport"},
 		{"invalid encryption", routeAux, []string{wgMain, strings.Replace(plainAux, `"none"`, `"invalid"`, 1)}, "unsupported"},
 		{"invalid TLS", routeAux, []string{wgMain, strings.Replace(plainAux, `"network":"ws"`, `"security":"tls","tlsSettings":{"allowInsecure":true}`, 1)}, "allowInsecure"},
 		{"trojan", routeAux, []string{wgMain, `{"tag":"aux","protocol":"trojan","settings":{"address":"192.0.2.1","port":80,"password":"test"}}`}, "trojan without TLS"},
@@ -109,13 +100,31 @@ func TestRoutedVLESSValidation(t *testing.T) {
 			}
 		})
 	}
-	for _, aux := range []string{
-		strings.Replace(plainAux, `"network":"ws"`, `"network":"ws","security":"tls"`, 1),
-		strings.Replace(plainAux, "192.0.2.10", "127.0.0.1", 1),
+	for _, tc := range []struct {
+		name, routing string
+		outbounds     []string
+		idx           int
+	}{
+		{"plain81 only", "", []string{plainAux}, 0},
+		{"plain81 default", routeAux, []string{plainAux, wgMain}, 0},
+		{"plain81 unreferenced", "", []string{wgMain, plainAux}, 1},
+		{"plain81 different tag", routeAux, []string{wgMain, strings.Replace(plainAux, `"aux"`, `"another"`, 1)}, 1},
+		{"plain81 untagged", routeAux, []string{wgMain, strings.Replace(plainAux, `"aux"`, `""`, 1)}, 1},
+		{"plain81 balancer tag only", strings.Replace(routeAux, "outboundTag", "balancerTag", 1), []string{wgMain, plainAux}, 1},
+		{"plain80 standalone", "", []string{plain80}, 0},
+		{"plain80 primary", routeAux, []string{plain80, wgMain}, 0},
+		{"plain80 routed", routeAux, []string{wgMain, plain80}, 1},
+		{"plain8080 standalone", "", []string{plain8080}, 0},
+		{"plain8080 routed", routeAux, []string{wgMain, plain8080}, 1},
+		{"plain domain 2052", "", []string{strings.Replace(strings.Replace(plainAux, "192.0.2.10", "example.com", 1), `"port":81`, `"port":2052`, 1)}, 0},
+		{"tls", routeAux, []string{wgMain, strings.Replace(plainAux, `"network":"ws"`, `"network":"ws","security":"tls"`, 1)}, 1},
+		{"loopback", routeAux, []string{wgMain, strings.Replace(plainAux, "192.0.2.10", "127.0.0.1", 1)}, 1},
 	} {
-		cfg, err := buildRoutedConfig(t, routeAux, wgMain, aux)
-		if err != nil || cfg.Outbound[1].ProxySettings.Type != serial.GetMessageType(&outbound.Config{}) {
-			t.Fatalf("valid VLESS changed: %v", err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := buildRoutedConfig(t, tc.routing, tc.outbounds...)
+			if err != nil || cfg.Outbound[tc.idx].ProxySettings.Type != serial.GetMessageType(&outbound.Config{}) {
+				t.Fatalf("valid VLESS changed: %v", err)
+			}
+		})
 	}
 }

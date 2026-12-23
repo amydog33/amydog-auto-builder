@@ -140,12 +140,13 @@ def verify_outputs(profile, label):
     require("transport/internet/websocket/dialer.go", "ReadBufferSize: 64 * 1024,", "WriteBufferSize: 64 * 1024,")
     require("transport/internet/tls/tls.go", ("c = WrapRecordFragment(c)", 2))
     require("infra/conf/xray.go", "if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {\n\t\treturn nil, err",
-            "if requiresTransportSecurity(&vlessCfg.Address) {\n\t\t\treturn plainVLESSError(vlessCfg)",
+            "if requiresTransportSecurity(&vlessCfg.Address) {\n\t\t\tif err := plainVLESSError(vlessCfg); err != nil {\n\t\t\t\treturn err\n\t\t\t}",
             'if tag := rule.GetTag(); tag != "" {\n\t\t\t\troutedTags[tag] = true',
             "if err == errPublicPlainVLESS && i > 0 && routedTags[rawOutboundConfig.Tag] {\n\t\t\toc = blockedVLESSOutbound(rawOutboundConfig.Tag)",
             ("[ALLOW-PLAIN-VLESS]", 0))
     require("infra/conf/zz_routed_vless.go", "vless without TLS or other encryption is prohibited", "[VLESS-BLOCKED]",
-            "invalid VLESS server address or port", "return errPublicPlainVLESS",
+            "[VLESS-PLAIN]", ("if c.Port == 80 {", 0),
+            "invalid VLESS server address or port", "return nil",
             "serial.ToTypedMessage(&proxyman.SenderConfig{})", "freedom.RuleAction_Block")
     require("proxy/freedom/freedom.go", "rule.action == RuleAction_Block && rule.network == allNetworks && len(rule.port) == 0 && rule.ip == nil")
     require("app/dispatcher/default.go", ("notifyHUD(", 3))

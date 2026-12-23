@@ -1085,8 +1085,16 @@ func (b *bind) scheduleWGDelayedPacket(delay time.Duration, addr net.Addr, ch <-
 \t\tb.mu.Lock()
 \t\tcur := b.PacketConn
 \t\tmuted := !b.backoffUntil.IsZero() && time.Now().Before(b.backoffUntil)
+\t\tsameClose := ch == nil || b.closeCh == ch
 \t\tb.mu.Unlock()
-\t\tif cur != nil && !muted {
+\t\tif ch != nil {
+\t\t\tselect {
+\t\t\tcase <-ch:
+\t\t\t\treturn
+\t\t\tdefault:
+\t\t\t}
+\t\t}
+\t\tif cur != nil && !muted && sameClose {
 \t\t\tif pkt := buildFn(); len(pkt) > 0 {
 \t\t\t\t_, _ = cur.WriteTo(pkt, addr)
 \t\t\t}
@@ -1754,11 +1762,16 @@ func (b *bind) wgShadowProbe(gen uint64, pkt []byte, addr net.Addr, startAt time
 \t}
 }
 
-func (b *bind) canWave2FreshHandshake(gen uint64) (*wgdevice.Device, bool) {
+func (b *bind) canWave2FreshHandshake(gen uint64, closeCh chan struct{}) (*wgdevice.Device, bool) {
 \tb.mu.Lock()
 \tdefer b.mu.Unlock()
-\tif b.PacketConn == nil || b.rebinding || b.hsGen != gen || b.hsAckedGen >= gen || b.hasFinalMask {
+\tif b.PacketConn == nil || b.rebinding || b.closeCh == nil || (closeCh != nil && b.closeCh != closeCh) || b.hsGen != gen || b.hsAckedGen >= gen || b.hasFinalMask {
 \t\treturn nil, false
+\t}
+\tselect {
+\tcase <-b.closeCh:
+\t\treturn nil, false
+\tdefault:
 \t}
 \tif !wgEnableRebind || b.healDevice == nil || b.hsStreak != 1 || b.hsWaveRetried {
 \t\treturn nil, false
@@ -1858,7 +1871,7 @@ func (b *bind) adaptiveWGHandshake(gen uint64, pkt []byte, addr net.Addr, startA
 \tif !sleepOrStop(wave2Wait) {
 \t\treturn
 \t}
-\tif dev, ok := b.canWave2FreshHandshake(gen); ok {
+\tif dev, ok := b.canWave2FreshHandshake(gen, closeCh); ok {
 \t\twgdevice.ForceHandshakeAfterBackoff(dev)
 \t\treturn
 \t}
@@ -2944,7 +2957,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     "\t\t\teffMTU = m\n"
                     "\t\t}\n"
                     "\t\tver := pkt[0] >> 4\n"
-                    "\t\tif ver == 4 && pkt[9] == 6 && (pkt[6]&0x1f) == 0 && pkt[7] == 0 {\n"
+                    "\t\tif ver == 4 && pkt[9] == 6 && (pkt[6]&0x3f) == 0 && pkt[7] == 0 {\n"
                     "\t\t\tipHL = int(pkt[0]&0x0f) * 4\n"
                     "\t\t\ttotalLen = int(pkt[2])<<8 | int(pkt[3])\n"
                     "\t\t\tif ipHL >= 20 && totalLen >= ipHL+20 && totalLen <= len(pkt) && effMTU > 40 {\n"

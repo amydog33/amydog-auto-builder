@@ -70,5 +70,6 @@ class PatchGuards(unittest.TestCase):
             installed = {p: p.read_bytes() for p in path.parent.glob("*.go")}
             patch_routed_vless()
             self.assertEqual(installed, {p: p.read_bytes() for p in path.parent.glob("*.go")})
-            require(path, "err == errPublicPlainVLESS && i > 0 && routedTags[rawOutboundConfig.Tag]")
-            require(path.with_name("zz_routed_vless.go"), "freedom.RuleAction_Block")
+            require(path, "if err := plainVLESSError(vlessCfg); err != nil {",
+                    "err == errPublicPlainVLESS && i > 0 && routedTags[rawOutboundConfig.Tag]")
+            require(path.with_name("zz_routed_vless.go"), "[VLESS-PLAIN]", ("if c.Port == 80 {", 0), "return nil", "freedom.RuleAction_Block")

@@ -23,7 +23,7 @@ def patch_routed_vless():
         # A protocol mismatch must fail before the one recoverable transport error.
         (security + "\n\n" + masque, masque + "\n\n" + security),
         ('return errors.New("vless without TLS or other encryption is prohibited unless the server address is a private IP or domain")',
-         'return plainVLESSError(vlessCfg)'),
+         'if err := plainVLESSError(vlessCfg); err != nil {\n\t\t\t\treturn err\n\t\t\t}'),
         ('\tif c.RouterConfig != nil {',
          '\troutedTags := make(map[string]bool)\n\tif c.RouterConfig != nil {'),
         ('\t\tconfig.App = append(config.App, serial.ToTypedMessage(routerConfig))',
