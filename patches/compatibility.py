@@ -18,7 +18,7 @@ TEMPLATES = {
     "wg_device": "_wg_patched/device", "proxy_socks": "proxy/socks",
     "transport_tls": "transport/internet/tls", "internet": "transport/internet",
     "udphop": "transport/internet/finalmask/udphop",
-    "infra_conf": "infra/conf",
+    "infra_conf": "infra/conf", "masque": "transport/internet/masque",
 }
 
 
@@ -46,6 +46,7 @@ def verify_inputs():
                  "app/dispatcher/default.go", "app/dns/dns.go", "app/dns/nameserver_udp.go",
                  "transport/internet/dialer.go", "transport/internet/hysteria/dialer.go",
                  "transport/internet/hysteria/congestion/bbr/bbr_sender.go", "transport/internet/tls/config.go", "transport/internet/tls/tls.go",
+                 "transport/internet/masque/warp.go",
                  "transport/internet/websocket/dialer.go", "transport/internet/grpc/dial.go"):
         if not Path(name).is_file():
             raise RuntimeError(f"Missing required patch target: {name}")
@@ -141,6 +142,9 @@ def verify_outputs(profile, label):
     require("transport/internet/tls/config.go", "[ALLOW-UNPINNED-TLS]", "AllowUnpinnedTLS     bool",
             "AllowUnpinnedTLS:     len(c.VerifyPeerCertByName) == 0 && len(c.PinnedPeerCertSha256) == 0 && len(c.EchConfigList) == 0 && len(c.EchServerKeys) == 0 && len(c.Certificate) == 0,",
             ("config.InsecureSkipVerify = true", 3))
+    require("transport/internet/masque/warp.go", "tlsConfig.Rand.(*xraytls.RandCarrier)",
+            "len(r.PinnedPeerCertSha256) > 0 || len(r.VerifyPeerCertByName) > 0",
+            "!bytes.Equal(leaf.RawSubjectPublicKeyInfo, config.Warp.PublicKey)")
     require("transport/internet/tls/tls.go", ("c = WrapRecordFragment(c)", 2))
     require("infra/conf/xray.go", "if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {\n\t\treturn nil, err",
             "if requiresTransportSecurity(&vlessCfg.Address) {\n\t\t\tif err := plainVLESSError(vlessCfg); err != nil {\n\t\t\t\treturn err\n\t\t\t}",
@@ -160,8 +164,8 @@ def verify_outputs(profile, label):
     require("transport/internet/finalmask/noise/config.go", "wrapped.(*noiseConn).path = dialer.UDPPath")
     require("transport/internet/finalmask/noise/conn.go", "c.generation = c.path.Generation")
     templates = list(Path(FILES_DIR).glob("*/*.go"))
-    if len(templates) != 27:
-        raise RuntimeError(f"Expected 27 Go templates for {label}, found {len(templates)}")
+    if len(templates) != 28:
+        raise RuntimeError(f"Expected 28 Go templates for {label}, found {len(templates)}")
     for file in templates:
         dest = Path(TEMPLATES[file.parent.name]) / file.name
         if dest.read_text(encoding="utf-8") != file.read_text(encoding="utf-8"):

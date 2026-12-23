@@ -60,11 +60,34 @@ def apply_core_tls_and_transport_patches():
         ),
     ]
     tls_cfg_updated = checked_rewrite(tls_cfg_path, tls_cfg_pairs)
+
+    # WithDestination also sets InsecureSkipVerify for unpinned TLS. Only an
+    # explicit certificate check takes precedence over the WARP endpoint key.
+    warp_path = "transport/internet/masque/warp.go"
+    warp_pairs = [
+        (
+            '\t"github.com/xtls/xray-core/common/errors"\n',
+            '\t"github.com/xtls/xray-core/common/errors"\n'
+            '\txraytls "github.com/xtls/xray-core/transport/internet/tls"\n',
+        ),
+        (
+            "\tif tlsConfig.InsecureSkipVerify == true {\n"
+            "\t\treturn nil // pcs or vcn or both\n"
+            "\t}",
+            "\tif r, ok := tlsConfig.Rand.(*xraytls.RandCarrier); ok &&\n"
+            "\t\t(len(r.PinnedPeerCertSha256) > 0 || len(r.VerifyPeerCertByName) > 0) {\n"
+            "\t\treturn nil // Xray's TLS callback verifies the certificate.\n"
+            "\t}",
+        ),
+    ]
+    warp_updated = checked_rewrite(warp_path, warp_pairs)
+
     path = "transport/internet/tls/tls.go"
     clients = ("tlsConn := tls.Client(c, config)", "utlsConn := utls.UClient(c, copyConfig(config), *fingerprint)")
     updated = checked_rewrite(path, [(line, "c = WrapRecordFragment(c)\n\t" + line) for line in clients])
     install_go_file("transport_tls/record_fragment.go", "transport/internet/tls/record_fragment.go")
-    write_text_transaction({tls_cfg_path: tls_cfg_updated, path: updated})
+    install_go_file("masque/zz_warp_verification_test.go", "transport/internet/masque/zz_warp_verification_test.go")
+    write_text_transaction({tls_cfg_path: tls_cfg_updated, warp_path: warp_updated, path: updated})
     print("  ✔ [TLS Unpinned] 已放行无固定证书/无 verifyPeerCertByName/无 ECH 的出站 TLS 节点 (保留固定证书/ECH/DNS/MITM 校验)")
 
     # 4. gRPC BDP 4MB/16MB 窗口扩张
