@@ -10,10 +10,10 @@ import (
 	"sync"
 	"testing"
 
+	feature_dns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
-	feature_dns "github.com/xtls/xray-core/features/dns"
 )
 
 // Sorting tests must not send DNS queries or depend on external assets.

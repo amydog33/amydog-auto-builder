@@ -29,7 +29,6 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -3126,7 +3125,7 @@ func resolveFast(ctx context.Context, dialer internet.Dialer, sess *sstpSession,
 	return ovpnFastResolveIPv4(ctx, dialer, sess, domain)
 }
 
-func handleVPNGateFixedNode(ctx context.Context, serverDest net.Destination, targetDest net.Destination, link *transport.Link, dialer internet.Dialer) error {
+func handleVPNGateFixedNode(ctx context.Context, serverDest net.Destination, targetDest net.Destination, link *buf.Link, dialer internet.Dialer) error {
 	sess, err := getOrCreateSSTPSession(ctx, serverDest, targetDest, dialer)
 	if err != nil {
 		return err

@@ -7,6 +7,20 @@ PATCH_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FILES_DIR = os.path.join(PATCH_ROOT, "patches", "files")
 
 
+def checked_rewrite(path, pairs):
+    """Accept a pristine file or the complete expected result, never a partial patch."""
+    with open(path, encoding="utf-8") as f:
+        code = f.read()
+    complete = all(code.count(new) == 1 and old not in code.replace(new, "", 1) for old, new in pairs)
+    if complete:
+        return code
+    for old, new in pairs:
+        if code.count(old) != 1 or new in code:
+            raise RuntimeError(f"{path}: missing, repeated or partially applied patch at {old[:84]!r}")
+        code = code.replace(old, new, 1)
+    return code
+
+
 def read_template_file(rel_path: str) -> str:
     src = os.path.join(FILES_DIR, *rel_path.split("/"))
     if not os.path.isfile(src):

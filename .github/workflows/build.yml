@@ -22,10 +22,12 @@ jobs:
     timeout-minutes: 90
     env:
       GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
       PYTHONUTF8: '1'
       XRAY_BUILD_PROFILE: ${{ inputs.profile }}
-      UPSTREAM_TAG: v26.11.9
-      PATCH_VERSION: V5.9.73
+      UPSTREAM_TAG: v26.12.22
+      UPSTREAM_SHA: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
+      PATCH_VERSION: V5.9.74
     steps:
       - name: Checkout canonical helper source from main
         uses: actions/checkout@v4
@@ -33,11 +35,11 @@ jobs:
           repository: amydog33/amydog-auto-builder
           ref: main
           path: helper
-      - name: Checkout clean Xray v26.11.9
+      - name: Checkout clean Xray v26.12.22
         uses: actions/checkout@v4
         with:
           repository: XTLS/Xray-core
-          ref: v26.11.9
+          ref: ${{ env.UPSTREAM_SHA }}
           path: xray
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -48,6 +50,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:XRAY_BUILD_PROFILE -notin @('stable', 'high-throughput', 'weak-network')) { throw "Unsupported profile: $env:XRAY_BUILD_PROFILE" }
+          if ((git -C xray rev-parse HEAD) -ne $env:UPSTREAM_SHA) { throw 'Unexpected upstream revision' }
           go version
           go env GOROOT GOVERSION GOTOOLCHAIN
           @'
@@ -59,11 +62,16 @@ jobs:
                   compile(path.read_bytes(), str(path), 'exec')
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Apply profile patches
+      - name: Test patch guards and apply profile patches
         working-directory: xray
         shell: pwsh
         run: |
+          $env:PYTHONPATH = (Resolve-Path ../helper).Path
+          python -m unittest -v patches.test_compatibility
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python ../helper/patch.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go mod verify
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Download and verify DNS test assets
         working-directory: xray
@@ -87,14 +95,32 @@ jobs:
             if ($expected -notmatch '^[0-9a-f]{64}$' -or $expected -ne $actual) { throw "SHA-256 validation failed for $dataPath" }
           }
           Write-Host "Verified DNS test assets at commit $assetSha"
-      - name: Test networking and DNS packages
+      - name: Run Windows test suite and integration scenarios
         working-directory: xray
         shell: pwsh
         run: |
-          go test -v -count=1 -timeout 5m ./proxy/tun ./proxy/wireguard 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/network-tests.log"
+          $external = '^(TestDOHNameServer|TestQUICNameServer|TestTCPLocalNameServer|TestLocalNameServer)($|With)|^TestECHDial$'
+          $log = "$env:RUNNER_TEMP/windows-tests.log"
+          go test -mod=readonly -p 2 -parallel 2 -v -count=1 -timeout 20m -skip $external ./... 2>&1 | Tee-Object -FilePath $log | Where-Object { $_ -match '^(ok\s|FAIL|--- FAIL|panic:|fatal error:|# )' }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -v -count=1 -timeout 5m -skip '^(TestDOHNameServer|TestQUICNameServer|TestTCPLocalNameServer|TestLocalNameServer)($|With)' ./app/dns 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/dns-tests.log"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($test in @('TestWireguard', 'TestLeakFiltersAccepted', 'TestTCPLargeSegment', 'TestWARPTCPProfileParameters', 'TestWARPTCPRemoteStartupAndLossPolicy', 'TestWGACKFilterAndSafety', 'TestWGSendUDPBatch', 'TestRaceDial', 'TestNoiseConcurrentHop', 'TestDNSCache', 'TestDNSLoopback', 'TestDNSClientDedupLogging')) {
+            if (!(Select-String -Path $log -Pattern "^--- PASS: $test " -Quiet)) { throw "Missing required regression: $test" }
+          }
+      - name: Check public DNS resolvers and ECH on the Windows runner
+        working-directory: xray
+        shell: pwsh
+        run: |
+          $external = '^(TestDOHNameServer|TestQUICNameServer|TestTCPLocalNameServer|TestLocalNameServer)($|With)|^TestECHDial$'
+          foreach ($attempt in 1..2) {
+            $log = "$env:RUNNER_TEMP/public-$attempt-tests.log"
+            go test -mod=readonly -v -count=1 -timeout 2m -run $external ./app/dns ./transport/internet/tls 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 2) { exit $LASTEXITCODE }
+            Write-Warning 'External DNS or ECH test failed. Retrying this group once.'
+          }
+          foreach ($test in @('TestDOHNameServer', 'TestQUICNameServer', 'TestTCPLocalNameServer', 'TestLocalNameServer', 'TestECHDial')) {
+            if (!(Select-String -Path $log -Pattern "^--- PASS: $test " -Quiet)) { throw "Missing external regression: $test" }
+          }
       - name: Upload Go test logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -107,18 +133,20 @@ jobs:
         working-directory: xray
         shell: pwsh
         run: |
-          $env:CGO_ENABLED = '0'
           $env:GOOS = 'windows'
           $env:GOARCH = 'amd64'
-          go build -o xray.exe -trimpath '-ldflags=-s -w -buildid=' ./main
+          go build -mod=readonly -o xray.exe -trimpath '-ldflags=-s -w -buildid=' ./main
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go version -m ./xray.exe
           $version = (& ./xray.exe version) -join [Environment]::NewLine
           Write-Host $version
           $profileLabels = @{ stable = 'Windows-Stable'; 'high-throughput' = 'Windows-HighThroughput'; 'weak-network' = 'Windows-WeakNetwork' }
           $expected = "Custom-$env:PATCH_VERSION-$($profileLabels[$env:XRAY_BUILD_PROFILE])"
-          if ($version -notmatch [regex]::Escape($expected)) { throw "Missing version label: $expected" }
-          $archive = "xray-windows-amd64-v26.11.9-$env:PATCH_VERSION-$env:XRAY_BUILD_PROFILE.zip"
+          if ($LASTEXITCODE -ne 0 -or !$version.StartsWith('Xray 26.12.22 ') -or !$version.Contains($expected) -or !$version.Contains('windows/amd64')) { throw "Unexpected version: $version" }
+          '{"inbounds":[{"listen":"127.0.0.1","port":18080,"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"protocol":"freedom"},{"protocol":"socks","settings":{"address":"127.0.0.1","port":1080}}]}' | Set-Content -Encoding utf8 smoke.json
+          ./xray.exe run -test -config smoke.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = "xray-windows-amd64-v26.12.22-$env:PATCH_VERSION-$env:XRAY_BUILD_PROFILE.zip"
           Compress-Archive -Path ./xray.exe -DestinationPath "../$archive" -CompressionLevel Optimal -Force
           $hash = (Get-FileHash -Algorithm SHA256 "../$archive").Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("../$($archive).sha256", "$hash  $archive" + [Environment]::NewLine, [Text.Encoding]::ASCII)
@@ -136,13 +164,14 @@ jobs:
               digest.update(b'\0')
           profile = os.environ['XRAY_BUILD_PROFILE']
           manifest = {
-              'schema': 1,
+              'schema': 2,
               'profile': profile,
               'branch': os.environ['GITHUB_REF_NAME'],
               'commit': os.environ['GITHUB_SHA'],
               'run_id': os.environ['GITHUB_RUN_ID'],
               'helper_commit': subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip(),
               'upstream_tag': os.environ['UPSTREAM_TAG'],
+              'upstream_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
               'patch_version': os.environ['PATCH_VERSION'],
               'source_sha256': digest.hexdigest(),
           }
@@ -155,8 +184,8 @@ jobs:
         with:
           name: windows-${{ inputs.profile }}-v5968
           path: |
-            xray-windows-amd64-v26.11.9-V5.9.73-${{ inputs.profile }}.zip
-            xray-windows-amd64-v26.11.9-V5.9.73-${{ inputs.profile }}.zip.sha256
+            xray-windows-amd64-v26.12.22-V5.9.74-${{ inputs.profile }}.zip
+            xray-windows-amd64-v26.12.22-V5.9.74-${{ inputs.profile }}.zip.sha256
             build-manifest-${{ inputs.profile }}.json
           if-no-files-found: error
           retention-days: 14

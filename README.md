@@ -2,24 +2,41 @@
 
 ## Windows profile build and release
 
-- 固定上游：XTLS/Xray-core `v26.11.9`；当前补丁版本：`V5.9.73`；目标平台：Windows amd64。
-- `main` 是公共补丁源码、测试和构建逻辑的唯一维护位置；构建工作流会显式从 `main` checkout helper 源码，并从干净上游 tag checkout Xray-core。
+- 固定上游：XTLS/Xray-core `v26.12.22`；当前补丁版本：`V5.9.74`；目标平台：Windows amd64。
+- `main` 是公共补丁源码、测试和构建逻辑的唯一维护位置。构建使用 [v26.12.22 对应的上游提交](https://github.com/XTLS/Xray-core/commit/cb0b20ee851d7fd68a903756b0c6ae3cd6486349)，校验三份产物的上游提交、`main` 提交和补丁指纹。
 - `windows-stable-v5968`、`windows-high-throughput-v5968`、`windows-weak-network-v5968` 只保留 profile 对应的触发工作流；它们调用 `main` 上的统一构建工作流，不维护补丁副本。
-- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.11.9-v5.9.73`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
+- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.12.22-v5.9.74`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
 - Release 必须包含三份带 profile 后缀的 ZIP 和三份 `.sha256` 文件。SHA-256 sidecar 需要与 ZIP 实际摘要一致。
 - 旧 staging 分支 `windows-tcp-profiles-v5968` 的构建工作流已停用，不用于发布。
 
+## 从 V5.9.73 升级
+
+- **先备份配置和旧程序**。VLESS、VMess 的 `settings.vnext` 和 SOCKS、HTTP、Trojan、Shadowsocks 的 `settings.servers` 已移除。将单个服务器的 `address`、`port` 和对应账户字段直接写入 `settings`，多个服务器分别配置出站。顶层旧出站 `mux` 会被忽略；VLESS、VMess 请使用 `settings.multiplex`。
+- 构建使用干净的 Go 1.27 工具链，不再改写 GOROOT。恢复上游证书验证和公网明文 VLESS 限制。请检查根证书、名称和加密设置；`xray.exe run -test -config config.json` 只检查配置，仍需验证实际连接。[回退到 V5.9.73](https://github.com/amydog33/amydog-auto-builder/releases/tag/v26.11.9-v5.9.73) 时请同时恢复旧配置。
+- UDP 入站 64 KiB 会话缓冲、DNS singleflight 和 WireGuard 请求上下文隔离均由上游提供。保留服务器关闭时的取消机制，以及 DNS 2.6 秒共享查询预算、正向缓存刷新和 V5.9.73 排序策略。
+
+| 版本 | TCP 窗口 / 大窗口 | 初始拥塞窗口 | 初始 SYN RTO | 中断容忍时间 |
+| --- | --- | --- | --- | --- |
+| Stable | 4 / 8 MiB | 48 MSS | 500 ms | 2 分钟 |
+| High-Throughput | 8 / 16 MiB | 64 MSS | 500 ms | 2 分钟 |
+| Weak-Network | 4 / 8 MiB | 10 MSS | 1 秒 | 4 分钟 |
+
+## 补丁和测试入口
+
 - patch.py：总入口、版本号 PATCH_VERSION、功能总开关
-- patches/warp_suite.py：WARP/WireGuard 主逻辑（bind.go 收发双端64包批处理+穿透统计包装层启用ReadFromUDPAddrPort零分配批收/精确补记ReadCounter+批计数单锁+Send锁外预扫与批发送快路径(已补reserved)+链式全双工零锁+12MB UDP缓冲/激进RTT自适应握手竞速+影子换口与主动swapLocalUDP互斥/代际作废防互踩+过期Type2排空与FinalMask隔离+同口DATA-HEAL纯净Type1探活与ewmaRTT+180ms影子等待+TRICKLE-HEAL 45s防抖/50ms死口瞬救/双轨诱饵+纯净Type1交替握手/握手波次飞行保护防冷启动早产换口退避死循环/真实黑洞断流自愈消除YouTube误杀/禁用Type4重复包防重放丢弃与发包锁争抢/AmneziaWG式I1-I2-Type1-I3 QUIC多包握手伪装+活跃流5~12s紧凑非mod16混入与KeepAlive配对伴随、send.go 小TCP打散0~48B/UDP>160B 零冗余填充、netstack.go RFC8305 45ms极速DNS+450ms对冲/1.8s单次超时+220ms Happy Eyeballs+BatchSize=64批读+2048高吞吐队列+DNS(53)高优(FQ-CoDel 16包配额公平调度)+窗口跃迁安全CAKE式纯TCP ACK去重+QUIC FIFO零乱序+校验和预检型min(tun.MTU(),1280) TCP SYN MSS钳位+原生TCP连接、DNS对冲与SWR缓存+单双栈胜出IP置顶缓存、KeepAlive、gVisor LFN 512K保底/8M/6M/32M窗口+InitCwnd=64+Cubic0.85/C0.80/WEst7.5/FastConv0.96+HyStart防早退+8192队列+channel.Endpoint有界阻塞背压(12ms上限防死锁)+WireGuard 专用 gVisor 关闭 RACK/TLP（借鉴 Xray-core PR #5600，通用 gVisor 栈不变）、PR #7372）
+- patches/compatibility.py + patches/test_compatibility.py：检查上游版本、依赖、原生功能、关键参数和 Go 模板。锚点缺失、重复或部分应用时停止构建。`go mod` 使用项目内的 `_gvisor_patched` 和 `_wg_patched` 副本。
+- patches/warp_suite.py：WireGuard 批处理、队列、重握、切网、ACK 过滤和 MSS 限制。保留 34 秒默认 KeepAlive、12 MiB UDP 缓冲、35/45 ms 双栈等待、450 ms 对冲、1.8 秒单次 DNS 和 220 ms 连接竞速。gVisor 接收/发送/上限为 8/6/32 MiB，初始窗口 64 MSS，Cubic Beta 0.85、C 0.80、FastConv 0.96。WEst 系数沿用上一版实际生效的 3.0；旧文档中的 7.5 未匹配该依赖版本。
+- patches/finalmask.py + patches/files/udphop/：在新 `FinalMask`、`MaskDialer` 接口上维护 [PR #7372](https://github.com/XTLS/Xray-core/pull/7372) 的本地适配，测试换端点、失败回退和并发写入。
 - patches/files/wg_device/fast_rekey.go：WireGuard 快速重握（>=1.5s精确触发返回值对齐）、下行认证丢包率统计
 - patches/files/proxy_wireguard/：WireGuard 独立组件（rx_batch_windows.go/unix.go 跨平台下行UDP无阻塞批量排空、tx_batch_linux.go/other.go 穿透统计包装层双栈安全64包sendmmsg批发送(精确补记WriteCounter)、ack_filter.go 窗口跃迁安全CAKE式纯TCP ACK去重、tcp_batch_conn.go 批读合并写单测组件（netstack已停用）、cps_decoy.go CPS/QUIC长短包诱饵与紧凑ACK混流伪装、ewma_health.go 健康度、route_watch_*.go Windows切网监听、zz_warp_v5914_test.go 单测）
-- patches/tcp_lightweight.py + patches/files/proxy_tun/zz_warp_speed_test.go：内置轻量 TCP 栈高BDP激进调优(4MB/8MB窗+48MSS起步+类CUBIC 0.75x柔和退避/4倍追窗/RTO保底4MSS+500ms初始SYN RTO+SACK精准判损杜绝WAN单包乱序误降窗)、漫游唤醒卡死连接
-- patches/dns_and_sockopt.py：外层 UDP DNS 补发、DNS 客户端排序补丁安装、Singleflight DoChan 隔离与正向乐观缓存刷新、DNS 防投毒防泄漏、多 IP 默认 Happy Eyeballs 竞速、WireGuard TCP 域名透传、PacketCounterConnection 穿透解包与批流量补记、全平台 7MB UDP 缓冲
+- patches/tcp_lightweight.py + patches/files/proxy_tun/zz_warp_speed_test.go：轻量 TCP 栈按上表选择参数，测试起步窗口、SACK 乱序、重传退避和漫游恢复。`TestTCPLargeSegment` 使用 Go 虚拟时钟隔离高负载下的 ACK 计时偏差，保留上游发送规模和断言。
+- patches/dns_and_sockopt.py：UDP DNS 补发、DNS 排序和正向缓存刷新、`transport/internet/dialer.go` 的 Happy Eyeballs、WireGuard TCP 域名透传、流量补记与 7 MiB UDP 缓冲。
+- patches/files/app_dns/zz_dns_cache_test.go + zz_dns_loopback_test.go：测试共享查询的取消、超时、过期响应，以及本地 HTTP/2 DoH、QUIC DoQ 的证书校验、双栈查询和缓存命中。Windows CI 另测公网 DNS、ECH 和需要管理员权限的 WFP 过滤器；公网组失败时允许重试一次，仍失败则停止发布。
 - patches/files/app_dns/zz_dns_dedup.go：单条规则可直接决定结果时跳过分组；其他情况按 DNS 实例延迟计算等价客户端和默认回退顺序。仅 Debug 级别构造规则与服务器列表。每次查询仍调用当前域名匹配器，按规则顺序保留首个命中；有 IP 过滤的客户端独立处理，命中无过滤的专属规则后停止回退。
 - patches/files/app_dns/zz_dns_dedup_test.go：去重、回退、日志、并发首次查询和切片隔离回归测试。在已打补丁的 Xray 根目录运行 `go test -race -run '^TestDNSClientDedup' ./app/dns`（Windows 需启用 CGO 并提供兼容编译器）。用 `go test -run '^$' -bench '^BenchmarkDNSClientDedup' -benchmem -cpu=1 -count=10 ./app/dns` 分别测量新建实例、真实匹配器单条命中与重复查询；结果只反映本地排序开销。
 - patches/vpngate.py + patches/files/proxy_socks/vpngate_sstp.go：VPNGate 的 MS-SSTP、SoftEther SSL / SSL-UDP 加速
 - patches/files/proxy_socks/vpngate_openvpn.go：VPNGate 的 OpenVPN TCP/UDP 引擎
-- patches/core_tls.py + patches/files/transport_tls/record_fragment.go：Go TLS/x509 证书放行、SNI 分片(TCP_NODELAY防粘包)、VLESS 80 无TLS、gRPC 大窗口、WebSocket 64KB大缓冲、Hysteria2 BBR 修复(PR #7632/#7679)与链式 1200B MTU/禁PMTUD/15s保活、UDP 入站 64KB 会话缓冲(PR #7676)、UDP 10091 HUD
+- patches/core_tls.py + patches/files/transport_tls/record_fragment.go：TLS 记录分片、gRPC 大窗口、WebSocket 64 KiB 缓冲、Hysteria2 BBR 修复（PR #7632/#7679）、链式连接 1200 B 初始包与 15 秒保活、UDP 10091 HUD。
 - patches/common.py：事务写入与通用辅助函数
 
 ## AI 修改规则

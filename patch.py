@@ -9,7 +9,7 @@ CI / 本地用法（在 Xray-core 源码根目录执行）：
 import os
 import sys
 
-PATCH_VERSION = "V5.9.73"
+PATCH_VERSION = "V5.9.74"
 BUILD_PROFILES = ("stable", "high-throughput", "weak-network")
 PROFILE_LABELS = {
     "stable": "Windows-Stable",
@@ -22,6 +22,8 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from patches.core_tls import apply_core_tls_and_transport_patches
+from patches.compatibility import verify_inputs, verify_outputs
+from patches.finalmask import patch_udp_path
 from patches.dns_and_sockopt import (
     patch_dns_and_wg_domain_v585,
     patch_wg_sockopt_v595,
@@ -40,11 +42,12 @@ def main():
         )
 
     print(f">>> [Patch {PATCH_VERSION}/{profile}] 开始应用 Windows 核心补丁...")
+    verify_inputs()
     apply_core_tls_and_transport_patches()
+    patch_udp_path()
     apply_vpngate_patches()
     patch_warp_suite(
         enable_gvisor=True,
-        enable_pr7372=True,
         enable_keepalive=True,
         enable_rebind=True,
         enable_junk=True,
@@ -55,6 +58,7 @@ def main():
     patch_wg_sockopt_v595()
     patch_xray_lightweight_tcp_v581(profile)
     apply_build_profile_label(profile)
+    verify_outputs(profile, f"Custom-{PATCH_VERSION}-{PROFILE_LABELS[profile]}")
     print(f"🎉 Xray 核心补丁注入完成！({PATCH_VERSION}/{profile}) 请执行 Windows 编译。")
 
 

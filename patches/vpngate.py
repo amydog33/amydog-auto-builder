@@ -1,5 +1,5 @@
 import os
-import re
+import subprocess
 
 from .common import install_go_file
 
@@ -13,8 +13,6 @@ def apply_vpngate_patches():
         print("  ✔ [CrossLayer] 已注入跨层漫游信号 common/errors/wg_roam_signal.go")
 
     socks_dir = "proxy/socks"
-    if not os.path.exists(socks_dir):
-        return
 
     vg_file = os.path.join(socks_dir, "vpngate_sstp.go")
     install_go_file("proxy_socks/vpngate_sstp.go", vg_file)
@@ -25,18 +23,16 @@ def apply_vpngate_patches():
 
     hook_snippet = """
 	if isVPNGateServer(server) {
-		return handleVPNGateFixedNode(ctx, server.Destination, destination, link, dialer)
+		return handleVPNGateFixedNode(ctx, server.Destination, destination, link, c.parent.Transport)
 	}
 """
-    if "handleVPNGateFixedNode" not in c_code:
-        new_code, n = re.subn(
-            r"(func\s*\(c\s*\*Client\)\s*Process\s*\([^)]*\)[^{]*\{[\s\S]*?server\s*:=\s*[^\n]+)",
-            r"\1\n" + hook_snippet,
-            c_code,
-            count=1,
-        )
-        if n == 0:
-            raise RuntimeError("❌ 未能在 proxy/socks/client.go 的 Process 函数中匹配到 server 变量赋值行！")
+    anchor = "\tserver := c.server\n"
+    if c_code.count(anchor) != 1 or "func (c *Client) Process(ctx context.Context, link *buf.Link) error {" not in c_code:
+        raise RuntimeError(f"[VPNGate] {client_go}: unexpected SOCKS client interface")
+    if hook_snippet not in c_code:
+        if "handleVPNGateFixedNode" in c_code:
+            raise RuntimeError(f"[VPNGate] {client_go}: incompatible hook")
+        new_code = c_code.replace(anchor, anchor + hook_snippet, 1)
         with open(client_go, "w", encoding="utf-8", newline="\n") as f:
             f.write(new_code)
         print("  ✔ [VPNGate 严格协议隔离主引擎] 成功注入")
@@ -48,6 +44,5 @@ def apply_vpngate_patches():
     install_go_file("proxy_socks/vpngate_openvpn.go", ovpn_file)
     print("  ✔ [VPNGate OpenVPN 严格协议引擎] 成功注入 (250ms UDP ARQ + 隧道优先 DNS + 动态 MTU/MSS)")
 
-    if os.system("go mod tidy") != 0:
-        raise RuntimeError("❌ go mod tidy 执行失败！")
+    subprocess.run(["go", "mod", "tidy"], check=True)
     print("  ✔ [Go Mod] 已同步 gVisor 与全协议依赖树")

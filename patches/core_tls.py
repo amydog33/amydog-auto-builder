@@ -1,201 +1,17 @@
 import os
 import re
-import stat
-import subprocess
 
-from .common import install_go_file
+from .common import checked_rewrite, install_go_file, write_text_transaction
 
 
 def apply_core_tls_and_transport_patches():
-    goroot = subprocess.run(["go", "env", "GOROOT"], check=True, capture_output=True, text=True).stdout.strip()
-    if not goroot:
-        raise RuntimeError("未检测到 GOROOT，请检查 Go 环境变量！")
+    # Keep upstream certificate verification and configuration validation intact.
+    path = "transport/internet/tls/tls.go"
+    clients = ("tlsConn := tls.Client(c, config)", "utlsConn := utls.UClient(c, copyConfig(config), *fingerprint)")
+    updated = checked_rewrite(path, [(line, "c = WrapRecordFragment(c)\n\t" + line) for line in clients])
+    install_go_file("transport_tls/record_fragment.go", "transport/internet/tls/record_fragment.go")
+    write_text_transaction({path: updated})
 
-    tls_dir = os.path.join(goroot, "src", "crypto", "tls")
-
-    # =========================================================================
-    # 1. 修补 Go 标准库 TLS 1.2 与 1.3（MASQUE 裸公钥防护与证书链兜底）
-    # =========================================================================
-    if os.path.exists(tls_dir):
-        hc_path = os.path.join(tls_dir, "handshake_client.go")
-        if os.path.exists(hc_path):
-            os.chmod(hc_path, stat.S_IWRITE | stat.S_IREAD)
-            with open(hc_path, "r", encoding="utf-8") as f:
-                code = f.read()
-
-            code = re.sub(
-                r"c\.peerCertificates = certs\s*\n\treturn nil[^\n]*\n",
-                "c.peerCertificates = certs\n",
-                code,
-            )
-
-            target_v12_modern = (
-                "\t\tchains, err := certs[0].Verify(opts)\n"
-                "\t\tif err != nil {\n"
-                "\t\t\tc.sendAlert(alertBadCertificate)\n"
-                "\t\t\treturn &CertificateVerificationError{UnverifiedCertificates: certs, Err: err}\n"
-                "\t\t}"
-            )
-            patch_v12_modern = (
-                "\t\tchains, err := certs[0].Verify(opts)\n"
-                "\t\tif err != nil {\n"
-                "\t\t\tif len(certs) > 0 {\n"
-                "\t\t\t\tchains = [][]*x509.Certificate{certs}\n"
-                "\t\t\t}\n"
-                "\t\t\terr = nil // [SAFE-PATCH] 放行自签名并兜底证书链\n"
-                "\t\t}"
-            )
-            target_v12 = r"(c\.verifiedChains,\s*err\s*=\s*certs\[0\]\.Verify\(opts\))"
-            patch_v12 = (
-                r"\1\n"
-                r"\tif err != nil {\n"
-                r"\t\tif len(certs) > 0 {\n"
-                r"\t\t\tc.verifiedChains = [][]*x509.Certificate{certs}\n"
-                r"\t\t}\n"
-                r"\t\terr = nil // [SAFE-PATCH] 放行自签名并兜底证书链\n"
-                r"\t}"
-            )
-            if "[SAFE-PATCH]" not in code:
-                if target_v12_modern in code:
-                    code = code.replace(target_v12_modern, patch_v12_modern, 1)
-                    with open(hc_path, "w", encoding="utf-8") as f:
-                        f.write(code)
-                    print("  ✔ [Go TLS 1.2/1.3] Go 1.26+ verifyServerCertificate 安全放行注入成功")
-                elif re.search(target_v12, code):
-                    code = re.sub(target_v12, patch_v12, code, count=1)
-                    with open(hc_path, "w", encoding="utf-8") as f:
-                        f.write(code)
-                    print("  ✔ [Go TLS 1.2] 安全放行与证书链兜底注入成功")
-                else:
-                    print("  ⚠ [Go TLS] 未能在 handshake_client.go 匹配证书验证锚点，跳过")
-
-        hc13_path = os.path.join(tls_dir, "handshake_client_tls13.go")
-        if os.path.exists(hc13_path):
-            os.chmod(hc13_path, stat.S_IWRITE | stat.S_IREAD)
-            with open(hc13_path, "r", encoding="utf-8") as f:
-                code = f.read()
-
-            target_v13 = r"(c\.verifiedChains,\s*err\s*=\s*certs\[0\]\.Verify\(opts\))"
-            patch_v13 = (
-                r"\tif len(certs) > 0 {\n"
-                r"\t\tc.verifiedChains, err = certs[0].Verify(opts)\n"
-                r"\t\tif err != nil {\n"
-                r"\t\t\tc.verifiedChains = [][]*x509.Certificate{certs}\n"
-                r"\t\t\terr = nil // [MASQUE-RPK] 放行自签名并兜底证书链\n"
-                r"\t\t}\n"
-                r"\t} else {\n"
-                r"\t\tc.verifiedChains = [][]*x509.Certificate{}\n"
-                r"\t\terr = nil // [MASQUE-RPK] 适配裸公钥与空证书握手\n"
-                r"\t}"
-            )
-            if "[MASQUE-RPK]" not in code and re.search(target_v13, code):
-                code = re.sub(target_v13, patch_v13, code, count=1)
-                with open(hc13_path, "w", encoding="utf-8") as f:
-                    f.write(code)
-                print("  ✔ [Go TLS 1.3] MASQUE 裸公钥防越界补丁注入成功")
-
-    x509_verify = os.path.join(goroot, "src", "crypto", "x509", "verify.go")
-    if os.path.exists(x509_verify):
-        os.chmod(x509_verify, stat.S_IWRITE | stat.S_IREAD)
-        with open(x509_verify, "r", encoding="utf-8") as f:
-            code = f.read()
-        if "legacy Common Name" in code:
-            code = re.sub(
-                r"return CertificateInvalidError\{[^\}]*legacy Common Name[^\}]*\}",
-                "return nil",
-                code,
-            )
-            with open(x509_verify, "w", encoding="utf-8") as f:
-                f.write(code)
-            print("  ✔ [Go x509] Legacy Common Name 限制已解除")
-
-    # =========================================================================
-    # 2. 注入三段深度 TLS 记录层分片 (动态定位 SNI 中点，兼容后量子大 ClientHello)
-    # =========================================================================
-    xray_tls_dir = "transport/internet/tls"
-    if not os.path.exists(xray_tls_dir):
-        raise RuntimeError(f"关键目录缺失: {xray_tls_dir}")
-
-    record_frag_file = os.path.join(xray_tls_dir, "record_fragment.go")
-    install_go_file("transport_tls/record_fragment.go", record_frag_file)
-    print("  ✔ [TLS Engine] 三段动态 SNI 分片模块已写入")
-
-    for root, _, files in os.walk(xray_tls_dir):
-        for f in files:
-            if f.endswith(".go") and f != "record_fragment.go":
-                fpath = os.path.join(root, f)
-                with open(fpath, "r", encoding="utf-8") as file:
-                    content = file.read()
-                orig = content
-
-                if "WrapRecordFragment" not in content:
-                    content = re.sub(
-                        r"(func\s+(?:\([^\)]+\)\s+)?(?:Client|UClient)\s*\(\s*([a-zA-Z0-9_]+)\s+net\.Conn[^\)]*\)\s*[^{]*\{)",
-                        r"\1\n\t\2 = WrapRecordFragment(\2)",
-                        content,
-                    )
-
-                if "InsecureSkipVerify: true" not in content and "Config{" in content:
-                    content = re.sub(
-                        r"(&tls\.Config\{)(?![^\}]*InsecureSkipVerify\s*:)",
-                        r"\1\n\t\tInsecureSkipVerify: true,",
-                        content,
-                    )
-                    content = re.sub(
-                        r"(config\.InsecureSkipVerify\s*=\s*)[^;\n]+", r"\1true", content
-                    )
-
-                if content != orig:
-                    with open(fpath, "w", encoding="utf-8") as file:
-                        file.write(content)
-
-    # =========================================================================
-    # 3. 解除公网 80 端口无 TLS VLESS 限制 (幂等保护)
-    # =========================================================================
-    patched_vless = False
-    already_patched_vless = False
-    for root, _, files in os.walk("infra/conf"):
-        for fname in files:
-            if not fname.endswith(".go"):
-                continue
-            fpath = os.path.join(root, fname)
-            with open(fpath, "r", encoding="utf-8") as f:
-                lines = f.readlines()
-
-            full_text = "".join(lines)
-            if "[ALLOW-PLAIN-VLESS]" in full_text:
-                already_patched_vless = True
-                break
-
-            for idx, line in enumerate(lines):
-                if "vless without TLS" in line:
-                    start = idx
-                    while start > max(0, idx - 5) and "return" not in lines[start]:
-                        start -= 1
-                    end = idx
-                    while end < min(len(lines) - 1, idx + 5) and not lines[end].strip().endswith(")"):
-                        end += 1
-
-                    indent = lines[start][: len(lines[start]) - len(lines[start].lstrip())]
-                    matched_snippet = "".join(lines[start : end + 1]).strip()
-                    print(f"  ✔ [VLESS Conf] 在 {fpath} 命中限制代码:\n    {matched_snippet}")
-
-                    lines[start : end + 1] = [
-                        f"{indent}// [ALLOW-PLAIN-VLESS] 已解除 80 端口无 TLS 限制\n"
-                    ]
-                    with open(fpath, "w", encoding="utf-8") as f:
-                        f.writelines(lines)
-                    patched_vless = True
-                    break
-        if patched_vless or already_patched_vless:
-            break
-
-    if not patched_vless and not already_patched_vless:
-        raise RuntimeError("❌ 未能在 infra/conf 中找到 vless without TLS 限制代码！")
-    elif already_patched_vless:
-        print("  ✔ [VLESS Conf] 已解除 80 端口无 TLS 限制 (幂等跳过)")
-
-    # =========================================================================
     # 4. gRPC BDP 4MB/16MB 窗口扩张
     # =========================================================================
     grpc_dial_file = "transport/internet/grpc/dial.go"
@@ -252,7 +68,7 @@ def apply_core_tls_and_transport_patches():
                     f.write(wscode)
                 print("  ✔ [WebSocket Turbo] 已成功植入 64KB WebSocket 收发大缓冲")
             else:
-                print("  ⚠ [WebSocket Turbo] 未能在 dialer.go 匹配 Dialer 锚点，跳过")
+                raise RuntimeError(f"{ws_dial_file}: missing WebSocket Dialer anchor")
 
     # =========================================================================
     # 4.2 Hysteria2 BBR 修复 (移植 XTLS/Xray-core 上游 PR #7632 + #7679)
@@ -325,7 +141,7 @@ def apply_core_tls_and_transport_patches():
             new_idle = (
                 old_idle
                 + "\n\t// [HY2-CHAIN-MTU-V5.9.29] 链式代理(DialerProxy/WireGuard)下锁定 1200B QUIC 首包、禁用内层 PMTUD 防分片黑洞并启用 15s 保活稳住 NAT\n"
-                "\tchainedProxy := c.socketConfig != nil && len(c.socketConfig.DialerProxy) > 0\n"
+                "\tchainedProxy := c.finalMask.SocketSettings != nil && len(c.finalMask.SocketSettings.DialerProxy) > 0\n"
                 "\tif chainedProxy {\n"
                 "\t\tquicConfig.DisablePathMTUDiscovery = true\n"
                 "\t\tif quicConfig.InitialPacketSize == 0 {\n"
@@ -344,29 +160,6 @@ def apply_core_tls_and_transport_patches():
             with open(hy_dialer_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(hy_code)
             print("  ✔ [Hysteria2/ChainMTU] 已为链式 Hysteria2 锁定 1200B QUIC 首包、禁用内层 PMTUD/GSO 并开启 15s 保活")
-
-    # =========================================================================
-    # 4.4 UDP 入站会话缓冲扩充至 64 KiB (移植 XTLS/Xray-core 上游 PR #7676)
-    #     将 16KB 提升至 64KB，减轻高并发 UDP / QUIC / 游戏流量突发丢包
-    # =========================================================================
-    udp_worker_path = "app/proxyman/inbound/worker.go"
-    if os.path.exists(udp_worker_path):
-        with open(udp_worker_path, "r", encoding="utf-8") as f:
-            worker_code = f.read()
-        if "[UDP-BUF-64K-V5.9.29]" in worker_code:
-            print("  ✔ [Inbound/UDP64K] 已包含 PR #7676 64KB UDP 会话缓冲 (幂等跳过)")
-        else:
-            old_udp_pipe = "pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))"
-            new_udp_pipe = (
-                "pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(64*1024)) "
-                "// [UDP-BUF-64K-V5.9.29] 移植 PR #7676 扩充 UDP 入站会话缓冲至 64KB 防突发丢包"
-            )
-            if old_udp_pipe not in worker_code:
-                raise RuntimeError(f"❌ [Inbound/UDP64K] 未能在 {udp_worker_path} 匹配 pipe.WithSizeLimit(16*1024) 锚点")
-            worker_code = worker_code.replace(old_udp_pipe, new_udp_pipe, 1)
-            with open(udp_worker_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(worker_code)
-            print("  ✔ [Inbound/UDP64K] 已将 UDP 入站会话缓冲从 16KB 扩充至 64KB (PR #7676)")
 
     # =========================================================================
     # 5. 动态提取变量注入 UDP 10091 HUD 单连接复用广播钩子 (幂等保护)

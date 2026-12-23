@@ -15,7 +15,6 @@ from .common import (
 
 def patch_warp_suite(
     enable_gvisor=True,
-    enable_pr7372=True,
     enable_keepalive=True,
     enable_rebind=True,
     enable_junk=True,
@@ -26,26 +25,19 @@ def patch_warp_suite(
     import re
     import stat
     import subprocess
-    import urllib.request
 
-    # 8.1 gVisor TCP 内核调优 (InitialCwnd = 32 + Cubic beta=0.80)
+    # Work on a private copy; never change the machine-wide module cache.
     if enable_gvisor:
-        r_gv = subprocess.run(
-            ["go", "list", "-m", "-f", "{{.Dir}}", "gvisor.dev/gvisor"],
-            capture_output=True,
-            text=True,
-        )
-        gvisor_dir = r_gv.stdout.strip() if r_gv.returncode == 0 else ""
+        from .compatibility import prepare_gvisor
+        gvisor_dir = prepare_gvisor()
         gvisor_tcp_dir = os.path.join(gvisor_dir, "pkg", "tcpip", "transport", "tcp") if gvisor_dir else ""
         if gvisor_tcp_dir and os.path.exists(gvisor_tcp_dir):
             patched_cwnd = 0
             patched_cc = 0
             patched_fc = 0
-            patched_west = 0
             patched_hystart = 0
             hystart_files = []
             hystart_syms = set()
-            west_syms = set()
             hystart_fn_re = re.compile(
                 r"func\s*(?:\([^)]+\)\s*)?[a-zA-Z_]*[hH]y[sS]tart[a-zA-Z0-9_]*\s*\([^)]*\)\s*(?:(bool)\s*)?\{"
             )
@@ -101,120 +93,26 @@ def patch_warp_suite(
                         "* 0.96",
                         tc_code,
                     )
-                    # 补偿 Beta=0.85 后 RFC 9438 WEst 线性斜率 3*(1-beta)/(1+beta) 减半问题（3.0 -> 7.5 恢复并适度提速爬坡）
-                    tc_code, n_west = re.subn(
-                        r"\b3(?:\.0)?(\s*\*\s*\(\s*1(?:\.0)?\s*-\s*(?:[a-zA-Z_][\w.]*\.)?[bB]eta\s*\)\s*\)?\s*/\s*\(\s*1(?:\.0)?\s*\+\s*(?:[a-zA-Z_][\w.]*\.)?[bB]eta\s*\))",
-                        r"7.5\1",
-                        tc_code,
-                    )
-                    if n_west == 0:
-                        west_syms.update(re.findall(r"\b(?:WEst|wEst|[a-zA-Z_]*[rR]eno[a-zA-Z0-9_]*)\b", tc_code))
+                    # V5.9.73 used the upstream WEst coefficient (3.0) on this gVisor revision.
                     patched_cc += n2 + n3
                     patched_fc += n_fc
-                    patched_west += n_west
 
                 if tc_code != orig_tc:
                     with open(fpath, "w", encoding="utf-8", newline="\n") as f:
                         f.write(tc_code)
             hs_syms_str = f"[{','.join(sorted(hystart_syms)[:6])}]" if hystart_syms else ""
-            west_syms_str = f"[{','.join(sorted(west_syms)[:6])}]" if patched_west == 0 and west_syms else ""
             hs_note = f"HyStart={patched_hystart}处({','.join(sorted(hystart_files)) or '无'}{hs_syms_str})"
             print(
                 f"  ✔ [WARP/gVisor-V5.9.66] InitialCwnd=64 ({patched_cwnd}处)，"
                 f"Cubic Beta=0.85+C=0.80+8M/6M/32M窗 ({patched_cc}处)，"
-                f"FastConv=0.96 ({patched_fc}处)，WEst斜率补偿=7.5 ({patched_west}处{west_syms_str})，{hs_note}"
+                f"FastConv=0.96 ({patched_fc}), WEst=3.0, {hs_note}"
             )
         else:
-            print("  ⚠ [WARP/gVisor] 未找到 gVisor 源码目录，跳过 TCP 调优")
+            raise RuntimeError("[WARP/gVisor] missing TCP source")
 
-    # 8.2 合入上游 PR #7372 (Fix noise after udphop，固定补丁 SHA256 校验，失败默认中止构建)
-    if enable_pr7372 and os.path.exists("transport/internet/finalmask/udphop"):
-        import hashlib
-        import time
-
-        pr_file = "_pr7372_noise_udphop.patch"
-        expected_sha256 = os.environ.get(
-            "PR7372_PATCH_SHA256",
-            "fdbde49d28f1339b037ed570e306f850804d0485091bb49130275e16497f7be0",
-        ).strip().lower()
-        allow_skip = os.environ.get("ALLOW_PR7372_SKIP", "").strip() == "1"
-        gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
-        sources = [
-            (
-                "https://api.github.com/repos/XTLS/Xray-core/pulls/7372",
-                {
-                    "User-Agent": "xray-patch/1.0",
-                    "Accept": "application/vnd.github.v3.patch",
-                    **({"Authorization": f"Bearer {gh_token}"} if gh_token else {}),
-                },
-            ),
-            (
-                "https://github.com/XTLS/Xray-core/pull/7372.patch",
-                {"User-Agent": "xray-patch/1.0"},
-            ),
-        ]
-
-        patch_bytes = b""
-        last_err = ""
-        for attempt in range(1, 4):
-            for url, headers in sources:
-                try:
-                    req = urllib.request.Request(url, headers=headers)
-                    with urllib.request.urlopen(req, timeout=20) as resp:
-                        data = resp.read()
-                    if data and b"diff --git" in data:
-                        got_sha = hashlib.sha256(data).hexdigest().lower()
-                        if expected_sha256 and got_sha != expected_sha256:
-                            raise RuntimeError(
-                                f"PR #7372 补丁 SHA256 不匹配: got={got_sha} expected={expected_sha256}"
-                            )
-                        patch_bytes = data
-                        break
-                except Exception as e:
-                    last_err = f"{url} -> {e}"
-            if patch_bytes:
-                break
-            time.sleep(attempt * 3)
-
-        if not patch_bytes:
-            if allow_skip:
-                print(f"  ⚠ [WARP/Finalmask] ALLOW_PR7372_SKIP=1 已开启，跳过 PR #7372: {last_err}")
-            else:
-                raise RuntimeError(f"❌ [WARP/Finalmask] 获取/校验固定 PR #7372 补丁失败，中止构建: {last_err}")
-        else:
-            with open(pr_file, "wb") as pf:
-                pf.write(patch_bytes)
-            try:
-                rev = subprocess.run(
-                    ["git", "apply", "--reverse", "--check", "--ignore-whitespace", pr_file],
-                    capture_output=True,
-                    text=True,
-                )
-                if rev.returncode == 0:
-                    print("  ✔ [WARP/Finalmask] PR #7372 已合入 (幂等跳过)")
-                else:
-                    chk = subprocess.run(
-                        ["git", "apply", "--check", "--ignore-whitespace", pr_file],
-                        capture_output=True,
-                        text=True,
-                    )
-                    cmd = (
-                        ["git", "apply", "--ignore-whitespace", pr_file]
-                        if chk.returncode == 0
-                        else ["git", "apply", "--3way", "--ignore-whitespace", pr_file]
-                    )
-                    res = subprocess.run(cmd, capture_output=True, text=True)
-                    if res.returncode != 0:
-                        raise RuntimeError(f"❌ 应用 PR #7372 补丁失败:\n{res.stderr.strip()}")
-                    print(f"  ✔ [WARP/Finalmask] PR #7372 补丁合入成功 (sha256={expected_sha256[:12]})")
-            finally:
-                if os.path.exists(pr_file):
-                    os.remove(pr_file)
     wg_dir = "proxy/wireguard"
-    if not os.path.exists(wg_dir):
-        return
 
-    # 8.3 原生 WireGuard 节点默认注入 25s KeepAlive (降低闲置 32B 小包密度，同时稳住宽带 NAT 映射)
+    # 8.3 原生 WireGuard 节点默认注入 34s KeepAlive (降低闲置 32B 小包密度，同时稳住宽带 NAT 映射)
     if enable_keepalive:
         patched_ka = False
         ka_pattern = re.compile(
@@ -246,7 +144,7 @@ def patch_warp_suite(
                 patched_ka = True
                 print(f"  ✔ [WARP/KeepAlive] 已在 {fpath} 注入默认 34s KeepAlive")
         if not patched_ka:
-            print("  ⚠ [WARP/KeepAlive] 未匹配到 KeepAlive 拼接逻辑，请检查 proxy/wireguard 源码")
+            raise RuntimeError("[WARP/KeepAlive] missing keepalive initialization")
 
     # 8.4 统一 WireGuard bind.go 增强套件 ([WG-BIND-SUITE-V5.9.6-NoLoopHeal])
     #     配置：BoringTun 认证下行真实缺包率联动 + 退避到期自动唤醒(消25s空窗) + 取消Type4自断
@@ -2185,7 +2083,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
         synced_wg = install_go_dir("proxy_wireguard", wg_dir)
         print(f"  ✔ [WARP/Modules-V5.9.14] 已同步 {len(synced_wg)} 个独立 Go 模块至 {wg_dir}: {synced_wg}")
 
-    # 8.5 保持 wireguard-go 原生 15s 断流重握超时 + 注入 TriggerFastHandshake() + 缩短内层 DNS 超时至 2s (V5.4+)
+    # 8.5 保持 wireguard-go 原生 15s 断流重握超时，注入 TriggerFastHandshake() 与内层 DNS 调优
     if enable_rebind or enable_obfs:
         import shutil
         import subprocess
@@ -2348,23 +2246,12 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     f.write(wg_send_code)
                 print(f"  ✔ [WARP/AEADPad] 已为 {wg_send_path} 注入 V5.9.29 内层打散 (纯ACK 0~32B / TCP&微UDP 0~112B / UDP>160B 零冗余)")
 
-        # proxy/wireguard/netstack.go: DNS 单次 1.2s 超时、350ms 备用查询、60s 最小缓存。
-        # IPv4 先到后最多等 80ms，IPv6 先到后给 IPv4 280ms 余量；TCP 候选间隔缩至 180ms。
+        # 内层 DNS：单次 1800ms，450ms 对冲，双栈收集 35/45ms；TCP 候选间隔 220ms。
         ns_path = os.path.join(wg_dir, "netstack.go")
         if os.path.exists(ns_path):
             with open(ns_path, "r", encoding="utf-8") as f:
                 ns_code = f.read()
             ns_changed = False
-            if "[WG-DNS-1200MS]" in ns_code:
-                print(f"  ✔ [WARP/NetstackDNS] {ns_path} 已缩短 DNS 超时至 1.2s (幂等跳过)")
-            elif "tnet.exchange(ctx, server, q, time.Second*5)" in ns_code:
-                ns_code = ns_code.replace(
-                    "tnet.exchange(ctx, server, q, time.Second*5)",
-                    "tnet.exchange(ctx, server, q, 1200*time.Millisecond /* [WG-DNS-1200MS] */)",
-                    1,
-                )
-                ns_changed = True
-                print(f"  ✔ [WARP/NetstackDNS] 已将 {ns_path} 单次 DNS 超时从 5s 缩短至 1.2s")
 
             if "[WG-NETSTACK-V5.9.14]" in ns_code:
                 print(f"  ✔ [WARP/NetstackV5.9.14] {ns_path} 已包含本版 SWR 缓存与拨号策略 (幂等跳过)")
@@ -2446,7 +2333,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     (
                         "\tfor i := 0; i < 2; i++ {\n"
                         "\t\tfor _, server := range tnet.dnsServers {\n"
-                        "\t\t\tp, h, err := tnet.exchange(ctx, server, q, 1200*time.Millisecond /* [WG-DNS-1200MS] */)",
+                        "\t\t\tp, h, err := tnet.exchange(ctx, server, q, time.Second*5)",
                         "\tusable := make([]netip.Addr, 0, len(tnet.dnsServers))\n"
                         "\tfor _, srv := range tnet.dnsServers {\n"
                         "\t\tif (srv.Is4() && tnet.hasV4) || (srv.Is6() && tnet.hasV6) {\n"
@@ -2873,7 +2760,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     for old, new in ns_replacements:
                         ns_code = ns_code.replace(old, new, 1)
                     ns_changed = True
-                    print(f"  ✔ [WARP/NetstackV5.9.14] 已为 {ns_path} 注入 Singleflight + SWR 缓存 + DNS 对冲去重 + 80/280ms 双栈收集 + 220ms Happy Eyeballs")
+                    print(f"  ✔ [WARP/NetstackV5.9.14] {ns_path}: Singleflight + SWR，DNS 1800ms/450ms 对冲，双栈 35/45ms，Happy Eyeballs 220ms")
                 else:
                     missing = [idx for idx, (old, _) in enumerate(ns_replacements, 1) if old not in ns_code]
                     raise RuntimeError(f"[WARP/NetstackV583] {ns_path} 锚点 {missing} 未匹配，停止构建")
@@ -2886,7 +2773,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
             ns_changed = ns_changed or dns_code != ns_code
             ns_code = dns_code
 
-            if "[WG-TUNQ-PRIO-V5.9.32]" in ns_code:
+            if "[WG-TUNQ-PRIO-V5.9.34]" in ns_code:
                 print(f"  ✔ [WARP/NetstackQ] {ns_path} 已包含 V5.9.32 64包批读+低膨胀零乱序双优先级出口队列 (幂等跳过)")
             else:
                 q_repls = [
@@ -3038,7 +2925,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     ns_changed = True
                     print(f"  ✔ [WARP/NetstackQ] 已为 {ns_path} 注入 V5.9.58 64包批读+FQ-CoDel 16包配额公平调度+窗口跃迁安全CAKE纯ACK去重 (2048普通FIFO + 256高优)")
                 else:
-                    print(f"  ⚠ [WARP/NetstackQ] {ns_path} 双优先级队列锚点未全匹配，跳过")
+                    raise RuntimeError(f"[WARP/NetstackQ] {ns_path}: missing queue anchors")
             # [WG-MSS-CLAMP-V5.9.58] 借鉴 iptables --tcp-flags SYN,RST SYN -j TCPMSS 与 gVisor TXChecksumOffload 规范：
             # 1) 严格按 IP 头 totalLen 截断，防止缓冲尾部填充字节污染奇偏移校验和；
             # 2) 改包前先全量校验 TCP 伪首部校验和，若遇到 offload/未计算校验和(0)则直接跳过绝不破坏原包；
@@ -3165,7 +3052,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     ns_changed = True
                     print(f"  ✔ [WARP/MSSClamp] 已在 {ns_path} 注入 V5.9.58 校验和预检型 TCP SYN MSS 钳位 (min(tun.MTU(),1280), RFC 1624)")
                 else:
-                    print(f"  ⚠ [WARP/MSSClamp] 未能在 {ns_path} 匹配 isPri 锚点，跳过")
+                    raise RuntimeError(f"[WARP/MSSClamp] {ns_path}: missing isPri anchor")
             if ns_changed:
                 with open(ns_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(ns_code)
@@ -3333,11 +3220,7 @@ func (e *wgBPChannelEP) Close() {
                             count=1,
                         )
                         if n_imp == 0:
-                            print(f"  ⚠ [WARP/gVisor-Stack] {fp} 缺少 {req_pkg} 且无法自动补 import，跳过")
-                            code = None
-                            break
-                if code is None:
-                    continue
+                            raise RuntimeError(f"{fp}: missing required import {req_pkg}")
 
                 m_nic = createnic_re.search(code)
                 if not m_nic:
@@ -3407,11 +3290,11 @@ func (e *wgBPChannelEP) Close() {
                         changed_gv = True
                         print(f"  ✔ [WARP/gVisor-BP] 已为 {fp} 挂接 V5.9.62 channel.Endpoint 有界阻塞背压 (cap={q_cap}, 12ms上限防死锁)")
                     else:
-                        print(f"  ⚠ [WARP/gVisor-BP] {fp} 缺少导入块，跳过背压包装")
+                        raise RuntimeError(f"{fp}: missing import block for backpressure")
 
             if changed_gv:
                 with open(fp, "w", encoding="utf-8", newline="\n") as f:
                     f.write(code)
 
         if gv_patched_files == 0:
-            print("  ⚠ [WARP/gVisor-Stack] 未匹配到 WireGuard gVisor CreateNIC 位置，请检查源码")
+            raise RuntimeError("[WARP/gVisor-Stack] missing WireGuard CreateNIC anchor")

@@ -1,7 +1,7 @@
 import hashlib
 import os
 
-from .common import install_go_file, write_text_transaction
+from .common import checked_rewrite, install_go_file, write_text_transaction
 
 
 def _patch_dns_sorter(path):
@@ -18,7 +18,7 @@ def _patch_dns_sorter(path):
         # logDecision. Never silently replace a modified upstream policy.
         a, b = code.index(start), code.index(end)
         known_sorters = {
-            "e7b8aeeffbee34e6b3cb1ca8925b23e58c725a8f22f0d8ba7dc8d717baa0559a": "sort",    # v26.11.9
+            "e7b8aeeffbee34e6b3cb1ca8925b23e58c725a8f22f0d8ba7dc8d717baa0559a": "sort",    # v26.11.9 / v26.12.22
             "e2431d5993559711798b2a2f0dc5f7f32fe5d6524e1df0adec7c9d94c4d38a4b": "sort",    # V5.9.71
             "5d91e09b14a772a773e902d668c33329cb6559f5ba3ea822061acd398161275e": "slices",  # V5.9.72
         }
@@ -128,7 +128,7 @@ def patch_dns_and_wg_domain_v585():
                 f.write(ucode)
             print(f"  ✔ [WARP/DNS-V5.9.8] 已为 {udp_dns_path} 注入 UDP DNS 500ms/1200ms 补发 + 15s 重复回包去重")
 
-    # B) proxy/wireguard/client.go: PreserveTargetDomain + 8s 建连保底 + bind.ctx 生命周期隔离 + Stats 4MB UDP Buffer 透传
+    # B) v26.12.22 owns the shared bind context. Keep its cancellation and restoration.
     wg_client_path = os.path.join("proxy", "wireguard", "client.go")
     if os.path.exists(wg_client_path):
         with open(wg_client_path, "r", encoding="utf-8") as f:
@@ -162,10 +162,8 @@ def patch_dns_and_wg_domain_v585():
             )
             old_udp_dial = '\t\tconn, err := h.tnet.Dial("udp", ob.Target.NetAddr())'
             new_udp_dial = '\t\tconn, err := h.tnet.DialContext(ctx, "udp", ob.Target.NetAddr()) // [WG-CLIENT-V5.9.7]'
-            old_setctx = "\th.bind.SetCtx(ctx)"
-            new_setctx = "\th.bind.SetCtx(context.WithoutCancel(ctx)) // [WG-CLIENT-V5.9.5] 防止单条请求取消污染共享 bind 生命周期"
             old_reserved = "\tbind.reserved = conf.Reserved"
-            new_reserved = "\tbind.reserved = conf.Reserved\n\tbind.SetFinalMask(streamSettings.FinalMask != nil) // [WG-CLIENT-V5.9.25] 同步外层 FinalMask 状态"
+            new_reserved = "\tbind.reserved = conf.Reserved\n\tbind.SetFinalMask(streamSettings.FinalMask.HasMasks()) // [WG-CLIENT-V5.9.25] 同步外层 FinalMask 状态"
             old_pcc = (
                 "func (c *PacketCounterConnection) WriteTo(p []byte, addr net.Addr) (n int, err error) {\n"
                 "\tn, err = c.PacketConn.WriteTo(p, addr)\n"
@@ -212,73 +210,18 @@ def patch_dns_and_wg_domain_v585():
                 + "}"
                 + pcc_unwrap_methods
             )
-            pcc_wbuf_tail = (
-                "func (c *PacketCounterConnection) SetWriteBuffer(bytes int) error {\n"
-                "\ttype wbufSetter interface{ SetWriteBuffer(int) error }\n"
-                "\tif s, ok := c.PacketConn.(wbufSetter); ok {\n"
-                "\t\treturn s.SetWriteBuffer(bytes)\n"
-                "\t}\n"
-                "\treturn nil\n"
-                "}"
-            )
-            if "[WG-CLIENT-V5.9.5]" in ccode:
-                if "SetFinalMask(" not in ccode:
-                    if old_reserved not in ccode:
-                        raise RuntimeError(f"❌ [WARP/Client-V5.9.25] 未能在 {wg_client_path} 匹配 bind.reserved 锚点")
-                    ccode = ccode.replace(old_reserved, new_reserved, 1)
-                if "UnwrapUDPConn()" not in ccode:
-                    if pcc_wbuf_tail in ccode:
-                        ccode = ccode.replace(pcc_wbuf_tail, pcc_wbuf_tail + pcc_unwrap_methods, 1)
-                    elif old_pcc in ccode:
-                        ccode = ccode.replace(old_pcc, old_pcc + pcc_unwrap_methods, 1)
-                    else:
-                        raise RuntimeError(f"❌ [WARP/Client-V5.9.62] 未能在 {wg_client_path} 匹配 PacketCounterConnection 锚点")
-            else:
-                if old_proc not in ccode or old_dial not in ccode or old_udp_dial not in ccode or old_setctx not in ccode or old_reserved not in ccode or old_pcc not in ccode:
-                    raise RuntimeError(f"❌ [WARP/Client-V5.9.25] 未能在 {wg_client_path} 匹配锚点")
-                ccode = (
-                    ccode.replace(old_proc, new_proc, 1)
-                    .replace(old_dial, new_dial, 1)
-                    .replace(old_udp_dial, new_udp_dial, 1)
-                    .replace(old_setctx, new_setctx, 1)
-                    .replace(old_reserved, new_reserved, 1)
-                    .replace(old_pcc, new_pcc, 1)
-                )
-            with open(wg_client_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(ccode)
-            print(f"  ✔ [WARP/Client-V5.9.62] 已为 {wg_client_path} 启用 PreserveTargetDomain、bind.ctx 隔离、FinalMask 同步、UDP Buffer 与 PacketCounterConnection 批收发透传")
+            pairs = [(old_proc, new_proc), (old_dial, new_dial), (old_udp_dial, new_udp_dial),
+                     (old_reserved, new_reserved), (old_pcc, new_pcc)]
+            write_text_transaction({wg_client_path: checked_rewrite(wg_client_path, pairs)})
 
-    # C) app/proxyman/outbound/handler.go: 仅对实现 PreserveTargetDomain() 的 WireGuard TCP 跳过单 IP 随机预解析
-    ob_path = os.path.join("app", "proxyman", "outbound", "handler.go")
-    if os.path.exists(ob_path):
-        with open(ob_path, "r", encoding="utf-8") as f:
-            ocode = f.read()
-        if "[WG-PRESERVE-DOMAIN-V5.8.5]" in ocode:
-            print(f"  ✔ [WARP/Outbound-V5.8.5] {ob_path} 已包含 WireGuard TCP 域名透传 (幂等跳过)")
-        else:
-            old_skip_main = "\t\tif session.SkipDNSResolveFromContext(ctx) {"
-            old_skip_rel = "\tif h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain()"
-            if old_skip_main in ocode:
-                ocode = ocode.replace(
-                    old_skip_main,
-                    "\t\t// [WG-PRESERVE-DOMAIN-V5.8.5] 仅对 WireGuard TCP 跳过单 IP 随机预解析，让 netstack.go 4-IP Happy Eyeballs 真正接管\n"
-                    "\t\t_, wgPreserve := h.proxy.(interface{ PreserveTargetDomain() bool })\n"
-                    "\t\tif session.SkipDNSResolveFromContext(ctx) || (wgPreserve && ob.Target.Network == net.Network_TCP) {",
-                    1,
-                )
-            elif old_skip_rel in ocode:
-                ocode = ocode.replace(
-                    old_skip_rel,
-                    "\t// [WG-PRESERVE-DOMAIN-V5.8.5] 仅对 WireGuard TCP 跳过单 IP 随机预解析，让 netstack.go 4-IP Happy Eyeballs 真正接管\n"
-                    "\t_, wgPreserve := h.proxy.(interface{ PreserveTargetDomain() bool })\n"
-                    "\tif !(wgPreserve && ob.Target.Network == net.Network_TCP) && h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain()",
-                    1,
-                )
-            else:
-                raise RuntimeError(f"❌ [WARP/Outbound-V5.8.5] 未能在 {ob_path} 匹配 TargetStrategy/SkipDNSResolve 锚点")
-            with open(ob_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(ocode)
-            print(f"  ✔ [WARP/Outbound-V5.8.5] 已为 {ob_path} 激活 WireGuard TCP 域名透传")
+    # C) Only preserve domains on TCP when the outbound explicitly opts in.
+    path = "app/proxyman/outbound/handler.go"
+    before = "\t\tif session.SkipDNSResolveFromContext(ctx) {"
+    after = (
+        "\t\tpreserver, ok := h.Proxy.(interface{ PreserveTargetDomain() bool })\n"
+        "\t\tif session.SkipDNSResolveFromContext(ctx) || (ok && ob.Target.Network == net.Network_TCP && preserver.PreserveTargetDomain()) {"
+    )
+    write_text_transaction({path: checked_rewrite(path, [(before, after)])})
 
     # D) DNS 客户端去重与回退策略在独立 Go 文件中维护。
     dns_go_path = os.path.join("app", "dns", "dns.go")
@@ -286,268 +229,43 @@ def patch_dns_and_wg_domain_v585():
         _patch_dns_sorter(dns_go_path)
         print("  ✔ [DNS/Sort-V5.9.73] 已安装按实例去重、回退顺序与按需调试日志")
 
-    # E) app/dns/nameserver_cached.go: 借鉴 Xray-core 上游主线 DoChan+WithoutCancel Singleflight 隔离 + sing-box 1.14 仅正向过期缓存 0ms 乐观返回并后台异步刷新
-    nc_path = os.path.join("app", "dns", "nameserver_cached.go")
-    if os.path.exists(nc_path):
-        with open(nc_path, "r", encoding="utf-8") as f:
-            ncode = f.read()
-        if "[DNS-SWR-DOCHAN-V5.9.22]" in ncode:
-            print(f"  ✔ [DNS/Cached-V5.9.22] {nc_path} 已包含 DoChan 隔离与正向 Optimistic SWR 补丁 (幂等跳过)")
-        else:
-            old_stale = (
-                "\t\t\t\tif cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {\n"
-                '\t\t\t\t\terrors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)\n'
-            )
-            new_stale = (
-                "\t\t\t\t// [DNS-SWR-DOCHAN-V5.9.22] 借鉴 sing-box 1.14 乐观缓存：仅当历史正向记录(err==nil且有IP)过期24h内时 0ms 先行返回并后台刷新\n"
-                "\t\t\t\tif (cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl)) ||\n"
-                "\t\t\t\t\t(!cache.serveStale && err == nil && len(ips) > 0 && ttl > -86400) {\n"
-                '\t\t\t\t\terrors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)\n'
-            )
-            old_fetch = (
-                "\tv, _, _ := s.getCacheController().requestGroup.Do(key, func() (any, error) {\n"
-                "\t\treturn doFetch(ctx, s, fqdn, option), nil\n"
-                "\t})\n"
-                "\tret := v.(result)\n\n"
-                "\treturn ret.ips, ret.ttl, ret.error"
-            )
-            new_fetch = (
-                "\t// [DNS-SWR-DOCHAN-V5.9.22] [V5.9.53] DoChan + WithoutCancel，缩短死链 Singleflight 上限至 2.6s(仍覆盖 0/500/1200ms 重试)，防止 1.1.1.1 断流拖死其他出站 4~8s\n"
-                "\tch := s.getCacheController().requestGroup.DoChan(key, func() (any, error) {\n"
-                "\t\tsharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2600*time.Millisecond)\n"
-                "\t\tdefer cancel()\n"
-                "\t\treturn doFetch(sharedCtx, s, fqdn, option), nil\n"
-                "\t})\n"
-                "\tselect {\n"
-                "\tcase <-ctx.Done():\n"
-                "\t\treturn nil, 0, ctx.Err()\n"
-                "\tcase res := <-ch:\n"
-                "\t\tret := res.Val.(result)\n"
-                "\t\treturn ret.ips, ret.ttl, ret.error\n"
-                "\t}"
-            )
-            if old_stale not in ncode or old_fetch not in ncode:
-                raise RuntimeError(f"❌ [DNS/Cached-V5.9.22] 未能在 {nc_path} 匹配锚点")
-            ncode = ncode.replace(old_stale, new_stale, 1).replace(old_fetch, new_fetch, 1)
-            with open(nc_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(ncode)
-            print(f"  ✔ [DNS/Cached-V5.9.22] 已为 {nc_path} 注入 DoChan 并发隔离与仅正向 0ms 乐观缓存刷新")
+    # E) Keep upstream DoChan, server lifecycle cancellation and background refresh.
+    path = "app/dns/nameserver_cached.go"
+    stale = "if cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {"
+    positive = (
+        "if (cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl)) ||\n"
+        "\t\t\t\t\t(!cache.serveStale && err == nil && len(ips) > 0 && ttl > -86400) {"
+    )
+    timeout = "sharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)"
+    write_text_transaction({path: checked_rewrite(path, [
+        (stale, positive), (timeout, timeout.replace("8*time.Second", "2600*time.Millisecond")),
+    ])})
+    install_go_file("app_dns/zz_dns_cache_test.go", "app/dns/zz_dns_cache_test.go")
+    install_go_file("app_dns/zz_dns_loopback_test.go", "app/dns/zz_dns_loopback_test.go")
+    _patch_race_dial()
 
-    # F) transport/internet/dialer.go + happy_eyeballs.go: 借鉴 sing-box 默认 RFC 8305 (120ms/4并发) 多 IP TCP 竞速与首连胜出即刻返回
-    dialer_path = os.path.join("transport", "internet", "dialer.go")
-    he_path = os.path.join("transport", "internet", "happy_eyeballs.go")
-    if os.path.exists(dialer_path) and os.path.exists(he_path):
-        with open(dialer_path, "r", encoding="utf-8") as f:
-            dlcode = f.read()
-        if "[HE-AUTO-V5.9.22]" in dlcode:
-            print(f"  ✔ [Dialer/HE-V5.9.22] {dialer_path} 已激活默认多 IP Happy Eyeballs 竞速 (幂等跳过)")
-        else:
-            old_dl = "\t\t} else if sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.TryDelayMs == 0 || sockopt.HappyEyeballs.MaxConcurrentTry == 0 || len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {"
-            new_dl = (
-                "\t\t// [HE-AUTO-V5.9.22] 解析出多 IP 时即使未配置 HappyEyeballs JSON 也自动触发 120ms/4 并发 RFC 8305 竞速，避免单 IP 随机踩中黑洞/卡死 IPv6\n"
-                "\t\t} else if len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {"
-            )
-            if old_dl not in dlcode:
-                raise RuntimeError(f"❌ [Dialer/HE-V5.9.22] 未能在 {dialer_path} 匹配 HappyEyeballs 判定锚点")
-            dlcode = dlcode.replace(old_dl, new_dl, 1)
-            with open(dialer_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(dlcode)
-            print(f"  ✔ [Dialer/HE-V5.9.22] 已在 {dialer_path} 为多 IP TCP 出站启用自动 Happy Eyeballs")
 
-        with open(he_path, "r", encoding="utf-8") as f:
-            hecode = f.read()
-        if "[HE-FASTWIN-V5.9.22]" in hecode:
-            print(f"  ✔ [HE/FastWin-V5.9.22] {he_path} 已包含首连即刻返回与默认参数兜底 (幂等跳过)")
-        else:
-            old_he = (
-                "func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Port, sockopt *SocketConfig, domain string) (net.Conn, error) {\n"
-                "\tif len(ips) < 2 {\n"
-                '\t\tpanic("at least 2 ips is required to race dial")\n'
-                "\t}\n\n"
-                "\tprioritizeIPv6 := sockopt.HappyEyeballs.PrioritizeIpv6\n"
-                "\tinterleave := sockopt.HappyEyeballs.Interleave\n"
-                "\ttryDelayMs := time.Duration(sockopt.HappyEyeballs.TryDelayMs) * time.Millisecond\n"
-                "\tmaxConcurrentTry := sockopt.HappyEyeballs.MaxConcurrentTry\n\n"
-                "\tips = sortIPs(ips, prioritizeIPv6, interleave)\n"
-                "\tnewCtx, cancel := context.WithCancel(ctx)\n"
-                "\tdefer cancel()\n"
-                "\tresultCh := make(chan *result, len(ips))\n"
-                "\tnextTryIndex := 0\n"
-                "\tactiveNum := uint32(0)\n"
-                "\ttimer := time.NewTimer(0)\n"
-                "\tvar winConn net.Conn\n"
-                '\terrors.LogDebug(ctx, "happy eyeballs racing dial for ", domain, " with IPs ", ips)\n'
-                "\tfor {\n"
-                "\t\tselect {\n"
-                "\t\tcase r := <-resultCh:\n"
-                "\t\t\tactiveNum--\n"
-                "\t\t\tselect {\n"
-                "\t\t\tcase <-ctx.Done():\n"
-                "\t\t\t\tcancel()\n"
-                "\t\t\t\ttimer.Stop()\n"
-                "\t\t\t\tif winConn != nil {\n"
-                "\t\t\t\t\twinConn.Close()\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tif r.conn != nil {\n"
-                "\t\t\t\t\tr.conn.Close()\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tif activeNum == 0 {\n"
-                "\t\t\t\t\treturn nil, ctx.Err()\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tcontinue\n"
-                "\t\t\tdefault:\n"
-                "\t\t\t\tif r.conn != nil {\n"
-                "\t\t\t\t\tcancel()\n"
-                "\t\t\t\t\ttimer.Stop()\n"
-                "\t\t\t\t\tif winConn == nil {\n"
-                "\t\t\t\t\t\twinConn = r.conn\n"
-                '\t\t\t\t\t\terrors.LogDebug(ctx, "happy eyeballs established connection for ", domain, " with IP ", ips[r.index])\n'
-                "\t\t\t\t\t} else {\n"
-                "\t\t\t\t\t\tr.conn.Close()\n"
-                "\t\t\t\t\t}\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tif winConn != nil && activeNum == 0 {\n"
-                "\t\t\t\t\treturn winConn, nil\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tif winConn != nil {\n"
-                "\t\t\t\t\tcontinue\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tif nextTryIndex < len(ips) {\n"
-                "\t\t\t\t\ttimer.Reset(0)\n"
-                "\t\t\t\t\tcontinue\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tif activeNum == 0 {\n"
-                '\t\t\t\t\terrors.LogDebugInner(ctx, r.err, "happy eyeballs no connection established for ", domain)\n'
-                "\t\t\t\t\treturn nil, r.err\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\ttimer.Stop()\n"
-                "\t\t\t\tcontinue\n"
-                "\t\t\t}\n\n"
-                "\t\tcase <-timer.C:\n"
-                "\t\t\tif nextTryIndex == len(ips) || activeNum == maxConcurrentTry {\n"
-                '\t\t\t\tpanic("impossible situation")\n'
-                "\t\t\t}\n"
-                "\t\t\tgo tcpTryDial(newCtx, src, sockopt, ips[nextTryIndex], port, nextTryIndex, resultCh)\n"
-                "\t\t\tactiveNum++\n"
-                "\t\t\tnextTryIndex++\n"
-                "\t\t\tif nextTryIndex == len(ips) || activeNum == maxConcurrentTry {\n"
-                "\t\t\t\ttimer.Stop()\n"
-                "\t\t\t} else {\n"
-                "\t\t\t\ttimer.Reset(tryDelayMs)\n"
-                "\t\t\t}\n"
-                "\t\t\tcontinue\n"
-                "\t\t}\n"
-                "\t}\n"
-                "}"
-            )
-            new_he = (
-                "// [HE-FASTWIN-V5.9.22] 异步排空败者连接，避免 TcpRaceDial 等待慢节点 teardown 阻塞胜出连接\n"
-                "func drainRaceConns(resultCh <-chan *result, rem uint32) {\n"
-                "\tfor rem > 0 {\n"
-                "\t\tr := <-resultCh\n"
-                "\t\trem--\n"
-                "\t\tif r != nil && r.conn != nil {\n"
-                "\t\t\t_ = r.conn.Close()\n"
-                "\t\t}\n"
-                "\t}\n"
-                "}\n\n"
-                "func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Port, sockopt *SocketConfig, domain string) (net.Conn, error) {\n"
-                "\tif len(ips) < 2 {\n"
-                '\t\tpanic("at least 2 ips is required to race dial")\n'
-                "\t}\n\n"
-                "\tprioritizeIPv6 := sockopt != nil && sockopt.DomainStrategy.PreferIP6() && !sockopt.DomainStrategy.PreferIP4()\n"
-                "\tinterleave := uint32(1)\n"
-                "\ttryDelayMs := 120 * time.Millisecond\n"
-                "\tmaxConcurrentTry := uint32(4)\n"
-                "\tif sockopt != nil && sockopt.HappyEyeballs != nil {\n"
-                "\t\tprioritizeIPv6 = sockopt.HappyEyeballs.PrioritizeIpv6\n"
-                "\t\tif sockopt.HappyEyeballs.Interleave > 0 {\n"
-                "\t\t\tinterleave = sockopt.HappyEyeballs.Interleave\n"
-                "\t\t}\n"
-                "\t\tif sockopt.HappyEyeballs.TryDelayMs > 0 {\n"
-                "\t\t\ttryDelayMs = time.Duration(sockopt.HappyEyeballs.TryDelayMs) * time.Millisecond\n"
-                "\t\t}\n"
-                "\t\tif sockopt.HappyEyeballs.MaxConcurrentTry > 0 {\n"
-                "\t\t\tmaxConcurrentTry = sockopt.HappyEyeballs.MaxConcurrentTry\n"
-                "\t\t}\n"
-                "\t}\n\n"
-                "\tips = sortIPs(ips, prioritizeIPv6, interleave)\n"
-                "\tnewCtx, cancel := context.WithCancel(ctx)\n"
-                "\tdefer cancel()\n"
-                "\tresultCh := make(chan *result, len(ips))\n"
-                "\tnextTryIndex := 0\n"
-                "\tactiveNum := uint32(0)\n"
-                "\ttimer := time.NewTimer(0)\n"
-                "\tdefer timer.Stop()\n"
-                '\terrors.LogDebug(ctx, "happy eyeballs racing dial for ", domain, " with IPs ", ips)\n'
-                "\tfor {\n"
-                "\t\tselect {\n"
-                "\t\tcase <-ctx.Done():\n"
-                "\t\t\tcancel()\n"
-                "\t\t\ttimer.Stop()\n"
-                "\t\t\tif activeNum > 0 {\n"
-                "\t\t\t\tgo drainRaceConns(resultCh, activeNum)\n"
-                "\t\t\t}\n"
-                "\t\t\treturn nil, ctx.Err()\n"
-                "\t\tcase r := <-resultCh:\n"
-                "\t\t\tactiveNum--\n"
-                "\t\t\tselect {\n"
-                "\t\t\tcase <-ctx.Done():\n"
-                "\t\t\t\tcancel()\n"
-                "\t\t\t\ttimer.Stop()\n"
-                "\t\t\t\tif r.conn != nil {\n"
-                "\t\t\t\t\tr.conn.Close()\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tif activeNum > 0 {\n"
-                "\t\t\t\t\tgo drainRaceConns(resultCh, activeNum)\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\treturn nil, ctx.Err()\n"
-                "\t\t\tdefault:\n"
-                "\t\t\t\tif r.conn != nil {\n"
-                "\t\t\t\t\tcancel()\n"
-                "\t\t\t\t\ttimer.Stop()\n"
-                '\t\t\t\t\terrors.LogDebug(ctx, "happy eyeballs established connection for ", domain, " with IP ", ips[r.index])\n'
-                "\t\t\t\t\tif activeNum > 0 {\n"
-                "\t\t\t\t\t\tgo drainRaceConns(resultCh, activeNum)\n"
-                "\t\t\t\t\t}\n"
-                "\t\t\t\t\treturn r.conn, nil\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tif nextTryIndex < len(ips) {\n"
-                "\t\t\t\t\ttimer.Reset(0)\n"
-                "\t\t\t\t\tcontinue\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tif activeNum == 0 {\n"
-                '\t\t\t\t\terrors.LogDebugInner(ctx, r.err, "happy eyeballs no connection established for ", domain)\n'
-                "\t\t\t\t\treturn nil, r.err\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\ttimer.Stop()\n"
-                "\t\t\t\tcontinue\n"
-                "\t\t\t}\n\n"
-                "\t\tcase <-timer.C:\n"
-                "\t\t\tif nextTryIndex == len(ips) || activeNum == maxConcurrentTry {\n"
-                "\t\t\t\ttimer.Stop()\n"
-                "\t\t\t\tcontinue\n"
-                "\t\t\t}\n"
-                "\t\t\tgo tcpTryDial(newCtx, src, sockopt, ips[nextTryIndex], port, nextTryIndex, resultCh)\n"
-                "\t\t\tactiveNum++\n"
-                "\t\t\tnextTryIndex++\n"
-                "\t\t\tif nextTryIndex == len(ips) || activeNum == maxConcurrentTry {\n"
-                "\t\t\t\ttimer.Stop()\n"
-                "\t\t\t} else {\n"
-                "\t\t\t\ttimer.Reset(tryDelayMs)\n"
-                "\t\t\t}\n"
-                "\t\t\tcontinue\n"
-                "\t\t}\n"
-                "\t}\n"
-                "}"
-            )
-            if old_he not in hecode:
-                raise RuntimeError(f"❌ [HE/FastWin-V5.9.22] 未能在 {he_path} 匹配 TcpRaceDial 锚点")
-            hecode = hecode.replace(old_he, new_he, 1)
-            with open(he_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(hecode)
-            print(f"  ✔ [HE/FastWin-V5.9.22] 已为 {he_path} 注入 RFC8305 默认兜底与胜出连接零等待立即返回")
-
+def _patch_race_dial():
+    # v26.12.22 moved TcpRaceDial into dialer.go. Check the entire function before moving it out.
+    path = "transport/internet/dialer.go"
+    with open(path, encoding="utf-8") as f:
+        code = f.read()
+    start = "func TcpRaceDial("
+    before = '\t\t} else if sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.TryDelayMs == 0 || sockopt.HappyEyeballs.MaxConcurrentTry == 0 || len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {'
+    after = '\t\t// [HE-AUTO-V5.9.22] 解析出多 IP 时即使未配置 HappyEyeballs JSON 也自动触发 120ms/4 并发 RFC 8305 竞速，避免单 IP 随机踩中黑洞/卡死 IPv6\n\t\t} else if len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {'
+    if code.count(start) == 1:
+        a = code.index(start)
+        b = code.index("\n}", a) + 2
+        if hashlib.sha256(code[a:b].encode()).hexdigest() != "0aa22e7223a3335676ef7e535247bdcb638e0ffe75a1fa1eb828088b11dd905e":
+            raise RuntimeError(f"{path}: unknown upstream TcpRaceDial")
+        if code.count(before) != 1 or code.count('\t"time"\n') != 1 or after in code:
+            raise RuntimeError(f"{path}: unexpected Happy Eyeballs dispatch or imports")
+        code = (code[:a] + code[b:].lstrip("\n")).replace(before, after, 1).replace('\t"time"\n', "", 1)
+    elif start in code or code.count(after) != 1 or before in code:
+        raise RuntimeError(f"{path}: incomplete Happy Eyeballs patch")
+    for name in ("zz_happy_eyeballs.go", "zz_happy_eyeballs_test.go"):
+        install_go_file("internet/" + name, "transport/internet/" + name)
+    write_text_transaction({path: code})
 
 
 def patch_wg_sockopt_v595():

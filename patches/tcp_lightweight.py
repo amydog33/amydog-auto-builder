@@ -1,7 +1,7 @@
 import os
 import re
 
-from .common import install_go_file, write_text_transaction
+from .common import checked_rewrite, install_go_file, write_text_transaction
 
 
 TCP_PROFILES = {
@@ -66,14 +66,6 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
     profile_marker = f"// [XRAY-BUILD-PROFILE:{profile}]"
 
     tcplw_path = os.path.join("proxy", "tun", "tcp_lightweight.go")
-    if not os.path.exists(tcplw_path):
-        for root, _, files in os.walk("."):
-            if "tcp_lightweight.go" in files:
-                tcplw_path = os.path.join(root, "tcp_lightweight.go")
-                break
-    if not os.path.exists(tcplw_path):
-        print("  ⚠ [WARP/TCPLW-V5.9.12] 未找到 tcp_lightweight.go（可能是旧版 gVisor 内核，跳过）")
-        return
 
     with open(tcplw_path, "r", encoding="utf-8") as f:
         code = f.read()
@@ -85,7 +77,7 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
     if existing_profiles and existing_profiles != [profile]:
         raise RuntimeError(
             f"{tcplw_path} was already built as {existing_profiles[0]!r}; "
-            f"use a clean v26.11.9 source tree for {profile!r}"
+            f"use a clean v26.12.22 source tree for {profile!r}"
         )
     already_patched = "[XRAY-TCPLW-V5.9.38]" in code
     if not already_patched and "[XRAY-TCPLW-V" in code:
@@ -436,7 +428,25 @@ func wakeStalledWGTCPConns() {
             if "[WARP-SPEED-TESTS-V5.9.12]" not in f.read():
                 raise RuntimeError(f"{speed_test_path} 已存在非本补丁文件，停止覆盖")
 
-    write_text_transaction({tcplw_path: code, stack_path: st_code})
+    # The upstream assertion assumes the sender fills a quarter window before
+    # the delayed ACK timer fires. Under -race a 16 MiB test flight can take
+    # several ticks. Keep the full flight and every upstream assertion intact.
+    test_path = os.path.join(os.path.dirname(tcplw_path), "stack_test.go")
+    large_test = "func TestTCPLargeSegment(t *testing.T) {"
+    timed_test = large_test + """
+	// Start the process-wide roaming monitor outside the virtual clock.
+	c := new(tcpConn)
+	registerWGTCPConn(c)
+	unregisterWGTCPConn(c)
+	synctest.Test(t, checkTCPLargeSegment)
+}
+
+func checkTCPLargeSegment(t *testing.T) {"""
+    test_code = checked_rewrite(test_path, [
+        ('\t"testing"\n', '\t"testing"\n\t"testing/synctest"\n'),
+        (large_test, timed_test),
+    ])
+    write_text_transaction({tcplw_path: code, stack_path: st_code, test_path: test_code})
     install_go_file("proxy_tun/zz_warp_speed_test.go", speed_test_path)
     print(
         f"  ✔ [WARP/TCPLW-V5.9.68/{profile}] 已升级 {tcplw_path} & {stack_path} "
