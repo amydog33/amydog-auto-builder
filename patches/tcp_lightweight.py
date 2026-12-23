@@ -294,6 +294,27 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
             "\t\tif due {\n\t\t\tif c.retransmits++;",
         ),
         (
+            "type held struct {\n\tseq  uint32\n\tdata *buf.Buffer\n}",
+            """type held struct {
+	seq  uint32
+	run  uint32 // segment count at both ends of a contiguous SACK block
+	data *buf.Buffer
+}
+
+// The receive loop drains whole runs. Removing a prefix never splits a run.
+func (c *tcpConn) heldBlock(i int) [2]uint32 {
+	first := c.rcvHeld[i]
+	last := c.rcvHeld[i+int(first.run)-1]
+	return [2]uint32{first.seq, last.seq + uint32(last.data.Len())}
+}""",
+        ),
+        (
+            "\t// rcvLast is the seq of the last one that was put into rcvHeld\n\trcvLast uint32",
+            "\t// Distance from the slice end to the most recently extended block's start.\n"
+            "\t// It stays valid across prefix removal, or exceeds len(rcvHeld) once drained.\n"
+            "\trcvRecentBack uint32",
+        ),
+        (
             "\tvar room [4][2]uint32",
             """	// Held segments are disjoint and sorted within one receive window. Equality
 	// of span and byte count proves there is a single block, even across wrap.
@@ -306,6 +327,42 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
 		return
 	}
 	var room [4][2]uint32""",
+        ),
+        (
+            """	n, last := 1, false
+	for i := 0; i < len(c.rcvHeld); {
+		start, end, recent := c.rcvHeld[i].seq, c.rcvHeld[i].seq, false
+		for ; i < len(c.rcvHeld) && c.rcvHeld[i].seq == end; i++ {
+			recent = recent || end == c.rcvLast
+			end += uint32(c.rcvHeld[i].data.Len())
+		}
+		if recent {
+			blocks[0], last = [2]uint32{start, end}, true
+		} else if n < len(blocks) {
+			blocks[n] = [2]uint32{start, end}
+			n++
+		}
+	}
+	list := blocks[:n]
+	if !last {
+		list = list[1:]
+	}""",
+            """	// Reserve the first slot even when the latest block has drained, as before.
+	recent := len(c.rcvHeld) - int(c.rcvRecentBack)
+	n := 1
+	if recent >= 0 {
+		blocks[0] = c.heldBlock(recent)
+	}
+	for i := 0; i < len(c.rcvHeld) && n < len(blocks); i += int(c.rcvHeld[i].run) {
+		if i != recent {
+			blocks[n] = c.heldBlock(i)
+			n++
+		}
+	}
+	list := blocks[:n]
+	if recent < 0 {
+		list = list[1:]
+	}""",
         ),
         (
             "\t// as much memory as it carries: the room that is left counts bytes, and a thousand tiny segments in pooled\n"
@@ -322,6 +379,86 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
 	}
 	c.rcvHeldBytes += uint32(b.Len())""",
         ),
+        (
+            "\tc.rcvHeld = slices.Insert(c.rcvHeld, i, held{seq, b})\n\tc.rcvLast = seq",
+            """	// Trimming has made this insertion disjoint. Only the immediate neighbors
+	// can join it; both are run boundaries. Interior counts are never read.
+	c.rcvHeld = slices.Insert(c.rcvHeld, i, held{seq: seq, data: b})
+	lo, hi := i, i
+	if i > 0 {
+		left := c.rcvHeld[i-1]
+		if left.seq+uint32(left.data.Len()) == seq {
+			lo -= int(left.run)
+		}
+	}
+	if i+1 < len(c.rcvHeld) && seq+uint32(b.Len()) == c.rcvHeld[i+1].seq {
+		hi += int(c.rcvHeld[i+1].run)
+	}
+	run := uint32(hi - lo + 1)
+	c.rcvHeld[lo].run, c.rcvHeld[hi].run = run, run
+	c.rcvRecentBack = uint32(len(c.rcvHeld) - lo)""",
+        ),
+        (
+            """// queued adds to parts what of sndQueue starts at seq, size bytes at most and as many parts as it has room for,
+// and returns them with their size. c.mu is held
+func (c *tcpConn) queued(parts [][]byte, seq uint32, size int) ([][]byte, int) {
+	skip, n := int32(seq-c.sndBase), 0
+	for _, b := range c.sndQueue {
+		if skip >= b.Len() {
+			skip -= b.Len()
+			continue
+		}
+		if n == size || len(parts) == cap(parts) {
+			break
+		}
+		p := b.BytesFrom(skip)
+		skip = 0
+		p = p[:min(len(p), size-n)]
+		parts = append(parts, p)
+		n += len(p)
+	}
+	return parts, n
+}""",
+            """// A cursor belongs to a single write or retransmission. Never retain one
+// on the connection: ACKs can release the queue prefix while writing.
+type tcpSendCursor struct {
+	queue buf.MultiBuffer
+	skip  int32
+}
+
+// take borrows at most size bytes without joining buffers or changing them.
+func (q *tcpSendCursor) take(parts [][]byte, size int) ([][]byte, int) {
+	n := 0
+	for len(q.queue) > 0 && n < size && len(parts) < cap(parts) {
+		b := q.queue[0]
+		if q.skip >= b.Len() {
+			q.skip -= b.Len()
+			q.queue = q.queue[1:]
+			continue
+		}
+		p := b.BytesFrom(q.skip)
+		p = p[:min(len(p), size-n)]
+		parts = append(parts, p)
+		n += len(p)
+		q.skip += int32(len(p))
+	}
+	return parts, n
+}""",
+        ),
+        (
+            "\tfor int32(end-seq) > 0 {\n\t\tvar part [1][]byte\n"
+            "\t\t_, n := c.queued(part[:0], seq, min(c.mss, int(end-seq)))",
+            "\tq := tcpSendCursor{queue: c.sndQueue, skip: int32(seq - c.sndBase)}\n"
+            "\tfor int32(end-seq) > 0 {\n\t\tvar part [1][]byte\n"
+            "\t\t_, n := q.take(part[:0], min(c.mss, int(end-seq)))",
+        ),
+        (
+            "\tc.writing = len(mb)",
+            "\tc.writing = len(mb)\n"
+            "\t// writing pins exactly this batch until the writer returns.\n"
+            "\tq := tcpSendCursor{queue: mb}",
+        ),
+        ("\t\tp, n := c.queued(parts, c.sndNxt, most)", "\t\tp, n := q.take(parts, most)"),
         (
             "\t\th.data.Release()\n\t\tc.rcvHeld = c.rcvHeld[1:]",
             "\t\tc.rcvHeldBytes -= uint32(h.data.Len())\n"

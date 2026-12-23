@@ -556,6 +556,116 @@ func TestWARPTCPHeldPoolLimit(t *testing.T) {
     if first.Cap() != 0 || c.rcvHeldBytes != 0 || len(c.rcvHeld) != 0 { t.Fatal("abort retained held data") }
 }
 
+// Compare emitted bytes to a linear walk, independent of any block metadata.
+func TestWARPTCPHeldBlockOrder(t *testing.T) {
+    for _, stamps := range []bool{false, true} {
+        c, packets := warpRecoveryConn(t)
+        c.stamps = stamps
+        start, slots := c.ipSize+tcpHeaderSize, 4
+        if stamps { start += tcpStamps; slots-- }
+        base, recent := c.rcvNxt, c.rcvNxt
+        check := func() {
+            t.Helper()
+            c.sendAck()
+            var blocks [][2]uint32
+            last := -1
+            for _, h := range c.rcvHeld {
+                if len(blocks) == 0 || blocks[len(blocks)-1][1] != h.seq {
+                    blocks = append(blocks, [2]uint32{h.seq, h.seq})
+                }
+                if h.seq == recent { last = len(blocks)-1 }
+                blocks[len(blocks)-1][1] += uint32(h.data.Len())
+            }
+            var want []byte
+            if len(blocks) != 0 {
+                want = []byte{1, 1, 5, 2}
+                add := func(v [2]uint32) {
+                    want = binary.BigEndian.AppendUint32(want, v[0])
+                    want = binary.BigEndian.AppendUint32(want, v[1])
+                    want[3] += 8
+                }
+                if last >= 0 { add(blocks[last]) }
+                left := slots-1
+                for i, v := range blocks {
+                    if i != last && left > 0 { add(v); left-- }
+                }
+            }
+            got := (*packets)[len(*packets)-1][start:]
+            if !bytes.Equal(got, want) { t.Fatalf("stamps=%v held=%d recent=%d: got %x, want %x", stamps, len(c.rcvHeld), recent, got, want) }
+        }
+        p := make([]byte, 100)
+        // Sparse blocks, insertion on both sides, bridging, wrap, duplicate.
+        for _, i := range []uint32{3, 4, 10, 23, 28, 35, 40, 55, 57, 56, 21, 22, 20, 17, 18, 19, 4, 2} {
+            n := len(c.rcvHeld)
+            c.hold(base+100*i, p)
+            if len(c.rcvHeld) > n { recent = base+100*i }
+            check()
+        }
+        // Drain the newest block, then drain older blocks ahead of a new one.
+        c.receive(segment{seq: base, payload: make([]byte, 250)})
+        check()
+        recent = base+5800
+        c.hold(recent, p)
+        for _, end := range []uint32{1050, 1780, 3550, 4040, 5500} {
+            c.receive(segment{seq: c.rcvNxt, payload: make([]byte, base+end-c.rcvNxt)})
+            check()
+        }
+        if c.rcvNxt != base+5900 || c.rcvHeldBytes != 0 { t.Fatal("incomplete drain") }
+    }
+}
+
+func TestWARPTCPWriteCursor(t *testing.T) {
+    for _, segmented := range []bool{false, true} {
+        c, packets := warpRecoveryConn(t)
+        l := c.stack.tun.(*link)
+        if segmented { l.wrong = t.Error; c.stack.segmenter = l }
+        // Acknowledge a previous write during the next write, across sequence wrap.
+        c.armed = true // the test supplies all ACKs synchronously
+        if _, err := c.Write(make([]byte, 2048)); err != nil { t.Fatal(err) }
+        base := c.sndNxt
+        *packets = nil
+        out := l.out
+        l.out = func(p []byte) {
+            out(p)
+            if len(*packets) == 1 {
+                c.mu.Lock()
+                c.acknowledge(segment{ack: base, window: 65535})
+                c.mu.Unlock()
+            }
+        }
+        raw := make([]byte, 7031)
+        for i := range raw { raw[i] = byte(i*71+i/211) }
+        var mb buf.MultiBuffer
+        pos := 0
+        for _, n := range []int{1, 0, 3010, 79, 1000, 2941} {
+            mb = append(mb, buf.FromBytes(bytes.Clone(raw[pos:pos+n])))
+            pos += n
+        }
+        if err := c.WriteMultiBuffer(mb); err != nil { t.Fatal(err) }
+        l.out = out
+        if c.sndBase != base || c.sndNxt != base+uint32(len(raw)) { t.Fatal("bad send range") }
+        verify := func(lo, hi int, psh bool) {
+            t.Helper()
+            for j, packet := range *packets {
+                h := packet[c.ipSize:]
+                data := h[int(h[12]>>4)*4:]
+                if len(data) == 0 || len(data) > c.mss || lo+len(data) > hi || binary.BigEndian.Uint32(h[4:]) != base+uint32(lo) ||
+                    !bytes.Equal(data, raw[lo:lo+len(data)]) || (h[13]&tcpPsh != 0) != (psh && lo+len(data) == hi) {
+                    t.Fatalf("segmented=%v packet=%d offset=%d length=%d", segmented, j, lo, len(data))
+                }
+                lo += len(data)
+            }
+            if lo != hi { t.Fatal("payload missing") }
+            *packets = nil
+        }
+        verify(0, len(raw), true)
+        c.retransmit(base+1701, base+6703)
+        verify(1701, 6703, false)
+        c.acknowledge(segment{ack: c.sndNxt, window: 65535})
+        if len(c.sndQueue) != 0 { t.Fatal("acknowledged data retained") }
+    }
+}
+
 func TestWARPTCPTailProbe(t *testing.T) {
     for _, mode := range []string{"ack", "lost-probe", "zero-window", "isolated", "no-sack", "no-ts", "local", "fin", "jitter", "due", "new-data"} {
         t.Run(mode, func(t *testing.T) {
