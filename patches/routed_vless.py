@@ -1,0 +1,39 @@
+"""Keep the primary outbound usable when an auxiliary route requires a blocked transport."""
+
+from .common import checked_rewrite, install_go_dir, write_text_transaction
+
+
+def patch_routed_vless():
+    path = "infra/conf/xray.go"
+    original = '''\tfor _, rawOutboundConfig := range outbounds {
+\t\toc, err := rawOutboundConfig.Build()
+\t\tif err != nil {'''
+    guarded = '''\tfor i, rawOutboundConfig := range outbounds {
+\t\toc, err := rawOutboundConfig.Build()
+\t\tif err == errPublicPlainVLESS && i > 0 && routedTags[rawOutboundConfig.Tag] {
+\t\t\toc = blockedVLESSOutbound(rawOutboundConfig.Tag)
+\t\t} else if err != nil {'''
+    security = '''\tif err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {
+\t\treturn nil, err
+\t}'''
+    masque = '''\tif _, ok := ts.(*masque.ClientConfig); !ok && senderSettings.StreamSettings != nil && senderSettings.StreamSettings.ProtocolName == "masque" {
+\t\treturn nil, errors.New("the masque transport can only be used by the masque outbound")
+\t}'''
+    updated = checked_rewrite(path, [
+        # A protocol mismatch must fail before the one recoverable transport error.
+        (security + "\n\n" + masque, masque + "\n\n" + security),
+        ('return errors.New("vless without TLS or other encryption is prohibited unless the server address is a private IP or domain")',
+         'return plainVLESSError(vlessCfg)'),
+        ('\tif c.RouterConfig != nil {',
+         '\troutedTags := make(map[string]bool)\n\tif c.RouterConfig != nil {'),
+        ('\t\tconfig.App = append(config.App, serial.ToTypedMessage(routerConfig))',
+         '''\t\tfor _, rule := range routerConfig.Rule {
+\t\t\tif tag := rule.GetTag(); tag != "" {
+\t\t\t\troutedTags[tag] = true
+\t\t\t}
+\t\t}
+\t\tconfig.App = append(config.App, serial.ToTypedMessage(routerConfig))'''),
+        (original, guarded),
+    ])
+    install_go_dir("infra_conf", "infra/conf")
+    write_text_transaction({path: updated})

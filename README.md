@@ -2,12 +2,18 @@
 
 ## Windows profile build and release
 
-- 固定上游：XTLS/Xray-core `v26.12.22`；当前补丁版本：`V5.9.74`；目标平台：Windows amd64。
+- 固定上游：XTLS/Xray-core `v26.12.22`；当前补丁版本：`V5.9.75`；目标平台：Windows amd64。
 - `main` 是公共补丁源码、测试和构建逻辑的唯一维护位置。构建使用 [v26.12.22 对应的上游提交](https://github.com/XTLS/Xray-core/commit/cb0b20ee851d7fd68a903756b0c6ae3cd6486349)，校验三份产物的上游提交、`main` 提交和补丁指纹。
 - `windows-stable-v5968`、`windows-high-throughput-v5968`、`windows-weak-network-v5968` 只保留 profile 对应的触发工作流；它们调用 `main` 上的统一构建工作流，不维护补丁副本。
-- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.12.22-v5.9.74`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
+- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.12.22-v5.9.75`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
 - Release 必须包含三份带 profile 后缀的 ZIP 和三份 `.sha256` 文件。SHA-256 sidecar 需要与 ZIP 实际摘要一致。
 - 旧 staging 分支 `windows-tcp-profiles-v5968` 的构建工作流已停用，不用于发布。
+
+## V5.9.75 多出站启动修复
+
+v2rayN 会把路由指定的节点一起写进配置。若某个附加出站被上游的公网明文 VLESS 检查拒绝，V5.9.74 会在启动主节点前退出。V5.9.75 对路由规则通过 `outboundTag` 明确引用、且不在首位的此类出站保留原标签，使用无延迟的阻断规则替代其连接。其他出站可以继续运行。配置文件和路由顺序保持原样。
+
+**看到 `[VLESS-BLOCKED]` 表示该出口不可用**。即使 `run -test` 显示 `Configuration OK`，命中该标签的 TCP、UDP 请求也会被阻断，不会自动改走主节点或直连。需要在两端配置匹配的加密才能恢复该出口。首个出站、无标签或未被规则引用的出站仍执行上游校验；TLS 设置错误、无效协议及其他配置错误仍会中止启动。
 
 ## 从 V5.9.73 升级
 
@@ -24,6 +30,7 @@
 ## 补丁和测试入口
 
 - patch.py：总入口、版本号 PATCH_VERSION、功能总开关
+- patches/routed_vless.py + patches/files/infra_conf/：隔离受限的附加 VLESS 出站。验证 WireGuard / Hysteria2 主出站、原标签、默认出站校验和无条件阻断。运行 `go test -run '^Test(RoutedVLESS|UnconditionalBlockFastPath)' ./infra/conf ./proxy/freedom`。
 - patches/compatibility.py + patches/test_compatibility.py：检查上游版本、依赖、原生功能、关键参数和 Go 模板。锚点缺失、重复或部分应用时停止构建。`go mod` 使用项目内的 `_gvisor_patched` 和 `_wg_patched` 副本。
 - patches/warp_suite.py：WireGuard 批处理、队列、重握、切网、ACK 过滤和 MSS 限制。保留 34 秒默认 KeepAlive、12 MiB UDP 缓冲、35/45 ms 双栈等待、450 ms 对冲、1.8 秒单次 DNS 和 220 ms 连接竞速。gVisor 接收/发送/上限为 8/6/32 MiB，初始窗口 64 MSS，Cubic Beta 0.85、C 0.80、FastConv 0.96。WEst 系数沿用上一版实际生效的 3.0；旧文档中的 7.5 未匹配该依赖版本。
 - patches/finalmask.py + patches/files/udphop/：在新 `FinalMask`、`MaskDialer` 接口上维护 [PR #7372](https://github.com/XTLS/Xray-core/pull/7372) 的本地适配，测试换端点、失败回退和并发写入。

@@ -18,6 +18,7 @@ TEMPLATES = {
     "wg_device": "_wg_patched/device", "proxy_socks": "proxy/socks",
     "transport_tls": "transport/internet/tls", "internet": "transport/internet",
     "udphop": "transport/internet/finalmask/udphop",
+    "infra_conf": "infra/conf",
 }
 
 
@@ -138,7 +139,15 @@ def verify_outputs(profile, label):
     require("transport/internet/grpc/dial.go", "grpc.WithInitialWindowSize(4 * 1024 * 1024)", "grpc.WithInitialConnWindowSize(16 * 1024 * 1024)")
     require("transport/internet/websocket/dialer.go", "ReadBufferSize: 64 * 1024,", "WriteBufferSize: 64 * 1024,")
     require("transport/internet/tls/tls.go", ("c = WrapRecordFragment(c)", 2))
-    require("infra/conf/xray.go", "vless without TLS or other encryption is prohibited", ("[ALLOW-PLAIN-VLESS]", 0))
+    require("infra/conf/xray.go", "if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {\n\t\treturn nil, err",
+            "if requiresTransportSecurity(&vlessCfg.Address) {\n\t\t\treturn plainVLESSError(vlessCfg)",
+            'if tag := rule.GetTag(); tag != "" {\n\t\t\t\troutedTags[tag] = true',
+            "if err == errPublicPlainVLESS && i > 0 && routedTags[rawOutboundConfig.Tag] {\n\t\t\toc = blockedVLESSOutbound(rawOutboundConfig.Tag)",
+            ("[ALLOW-PLAIN-VLESS]", 0))
+    require("infra/conf/zz_routed_vless.go", "vless without TLS or other encryption is prohibited", "[VLESS-BLOCKED]",
+            "invalid VLESS server address or port", "return errPublicPlainVLESS",
+            "serial.ToTypedMessage(&proxyman.SenderConfig{})", "freedom.RuleAction_Block")
+    require("proxy/freedom/freedom.go", "rule.action == RuleAction_Block && rule.network == allNetworks && len(rule.port) == 0 && rule.ip == nil")
     require("app/dispatcher/default.go", ("notifyHUD(", 3))
     for system in ("windows", "linux", "darwin"):
         require(f"transport/internet/sockopt_{system}.go", "SO_RCVBUF, 7*1024*1024", "SO_SNDBUF, 7*1024*1024")
@@ -147,8 +156,8 @@ def verify_outputs(profile, label):
     require("transport/internet/finalmask/noise/config.go", "wrapped.(*noiseConn).path = dialer.UDPPath")
     require("transport/internet/finalmask/noise/conn.go", "c.generation = c.path.Generation")
     templates = list(Path(FILES_DIR).glob("*/*.go"))
-    if len(templates) != 25:
-        raise RuntimeError(f"Expected 25 Go templates for V5.9.74, found {len(templates)}")
+    if len(templates) != 27:
+        raise RuntimeError(f"Expected 27 Go templates for V5.9.75, found {len(templates)}")
     for file in templates:
         dest = Path(TEMPLATES[file.parent.name]) / file.name
         if dest.read_text(encoding="utf-8") != file.read_text(encoding="utf-8"):

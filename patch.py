@@ -9,7 +9,7 @@ CI / 本地用法（在 Xray-core 源码根目录执行）：
 import os
 import sys
 
-PATCH_VERSION = "V5.9.74"
+PATCH_VERSION = "V5.9.75"
 BUILD_PROFILES = ("stable", "high-throughput", "weak-network")
 PROFILE_LABELS = {
     "stable": "Windows-Stable",
@@ -24,6 +24,7 @@ if _THIS_DIR not in sys.path:
 from patches.core_tls import apply_core_tls_and_transport_patches
 from patches.compatibility import verify_inputs, verify_outputs
 from patches.finalmask import patch_udp_path
+from patches.routed_vless import patch_routed_vless
 from patches.dns_and_sockopt import (
     patch_dns_and_wg_domain_v585,
     patch_wg_sockopt_v595,
@@ -44,6 +45,7 @@ def main():
     print(f">>> [Patch {PATCH_VERSION}/{profile}] 开始应用 Windows 核心补丁...")
     verify_inputs()
     apply_core_tls_and_transport_patches()
+    patch_routed_vless()
     patch_udp_path()
     apply_vpngate_patches()
     patch_warp_suite(

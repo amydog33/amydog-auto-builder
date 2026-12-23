@@ -8,6 +8,7 @@ import unittest
 from .common import checked_rewrite
 from .compatibility import require, verify_inputs
 from .dns_and_sockopt import _patch_race_dial
+from .routed_vless import patch_routed_vless
 
 
 class PatchGuards(unittest.TestCase):
@@ -52,3 +53,22 @@ class PatchGuards(unittest.TestCase):
             require(path.with_name("zz_happy_eyeballs.go"), start, "tryDelayMs := 120 * time.Millisecond",
                     "maxConcurrentTry := uint32(4)")
 
+    def test_routed_vless_guard(self):
+        path = Path("infra/conf/xray.go")
+        src = path.read_text(encoding="utf-8")
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            path.parent.mkdir(parents=True)
+            for bad in (src.replace("vless without TLS", "changed"), src + src,
+                        src.replace("for _, rawOutboundConfig", "for i, rawOutboundConfig")):
+                self.assertNotEqual(src, bad)
+                path.write_text(bad, encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    patch_routed_vless()
+                self.assertEqual(path.read_text(encoding="utf-8"), bad)
+            path.write_text(src, encoding="utf-8")
+            patch_routed_vless()
+            installed = {p: p.read_bytes() for p in path.parent.glob("*.go")}
+            patch_routed_vless()
+            self.assertEqual(installed, {p: p.read_bytes() for p in path.parent.glob("*.go")})
+            require(path, "err == errPublicPlainVLESS && i > 0 && routedTags[rawOutboundConfig.Tag]")
+            require(path.with_name("zz_routed_vless.go"), "freedom.RuleAction_Block")
