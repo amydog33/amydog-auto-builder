@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import stat
@@ -123,44 +124,11 @@ def normalize_authenticated_rx_hook(code):
     )
 
 
-def add_wg_dial_budget(code):
-    """为并发拨号注入预算；已注入时核对完整实现，拒绝混用旧预算。"""
-    anchor = "\t\t\t\tc, err := tnet.DialContextTCPAddrPort(raceCtx, target)"
-    replacement = (
-        "\t\t\t\t// [WG-DIAL-BUDGET-V5.9.10] [WG-SPEED-V5.9.12] 每地址最多 4 秒，并为后续批次保留时间\n"
-        "\t\t\t\tattemptTimeout := 4 * time.Second\n"
-        "\t\t\t\tif deadline, ok := raceCtx.Deadline(); ok {\n"
-        "\t\t\t\t\twaves := (len(addrs) - targetIdx + maxConc - 1) / maxConc\n"
-        "\t\t\t\t\tattemptTimeout = min(attemptTimeout, time.Until(deadline)/time.Duration(waves))\n"
-        "\t\t\t\t}\n"
-        "\t\t\t\tdialCtx, dialCancel := context.WithTimeout(raceCtx, attemptTimeout)\n"
-        "\t\t\t\tc, err := tnet.DialContextTCPAddrPort(dialCtx, target)\n"
-        "\t\t\t\tdialCancel()"
-    )
-    if "[WG-DIAL-BUDGET-V5.9.10]" in code:
-        compact = re.sub(r"\s+", "", code)
-        if compact.count(re.sub(r"\s+", "", replacement)) != 1 or anchor in code:
-            raise RuntimeError("WireGuard 拨号预算补丁不完整，请使用干净源码重试")
-        return code
-    if code.count(anchor) != 1:
-        raise RuntimeError("未找到唯一的 V5.9.9 WireGuard 拨号锚点，请使用干净源码重试")
-    return code.replace(anchor, replacement, 1)
-
-
-def fix_wg_dns_context_errors(code):
-    """Singleflight 的独立等待者仍返回可识别的 DNS 错误，并保留取消原因。"""
-    start = "func (tnet *Net) LookupContextHost(ctx context.Context, host string) ([]string, error) {"
-    end = "func (tnet *Net) lookupHostInner(ctx context.Context, host string) ([]string, error) {"
-    if code.count(start) != 1 or code.count(end) != 1:
-        raise RuntimeError("未找到唯一的 WireGuard DNS singleflight 函数，停止修补错误类型")
-    begin = code.index(start)
-    finish = code.index(end, begin)
-    wrapper = code[begin:finish]
-    old = "return nil, ctx.Err()"
-    new = "return nil, &net.DNSError{UnwrapErr: ctx.Err(), Err: ctx.Err().Error(), Name: host, IsTimeout: ctx.Err() == context.DeadlineExceeded}"
-    compact = re.sub(r"\s+", "", wrapper)
-    if wrapper.count(old) == 2 and compact.count(re.sub(r"\s+", "", new)) == 0:
-        wrapper = wrapper.replace(old, new)
-    elif wrapper.count(old) != 0 or compact.count(re.sub(r"\s+", "", new)) != 2:
-        raise RuntimeError("WireGuard DNS 等待路径不完整，请使用干净源码重建")
-    return code[:begin] + wrapper + code[finish:]
+def pinned_section(code, start, end, digest):
+    """Refuse to replace an upstream function if any part of it changed."""
+    if code.count(start) != 1 or code.count(end) != 1 or code.index(start) >= code.index(end):
+        raise RuntimeError(f"Unexpected upstream section: {start}")
+    section = code[code.index(start):code.index(end)]
+    if hashlib.sha256(section.encode("utf-8")).hexdigest() != digest:
+        raise RuntimeError(f"Upstream code changed: {start}")
+    return section

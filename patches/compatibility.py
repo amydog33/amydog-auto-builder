@@ -101,7 +101,7 @@ def verify_outputs(profile, label):
             "fresh := (c.rcvNxt - seq) - (heldBefore - c.rcvHeldBytes)", "c.sampleDownload(int(fresh), true)",
             "c.downloadWindow(max(c.window-c.rcvLen, 0))", "c.rcvAdvertised < c.downloadTarget()/2", "c.resetDownload()",
             'warpRemoteBuildProfile == "high-throughput" && c.stack.stamps && over > c.rcvHeld[i].data.Len()',
-            "c.holdOverlap(i, seq, payload)")
+            "c.holdOverlap(i, seq, payload)", "c.repairShortGap()", "c.shortGap(window)")
     require("proxy/tun/stack_test.go", "synctest.Test(t, checkTCPLargeSegment)", "int32(r.ack-acked) < s.window/4")
     require("app/dns/dns.go", "clientPlan             dnsClientPlan", ("func (s *DNS) sortClients(", 0))
     require("app/dns/nameserver_cached.go", "!cache.serveStale && err == nil && len(ips) > 0 && ttl > -86400",
@@ -114,23 +114,35 @@ def verify_outputs(profile, label):
     require("proxy/socks/client.go", "handleVPNGateFixedNode(ctx, server.Destination, destination, link, c.parent.Transport)")
     require("proxy/wireguard/client.go", "func (*Handler) PreserveTargetDomain() bool", "bind.SetFinalMask(streamSettings.FinalMask.HasMasks())",
             'h.tnet.DialContext(ctx, "udp",', "dialTimeout = 12 * time.Second", "func (c *PacketCounterConnection) UnwrapUDPConn()",
-            'persistent_keepalive_interval=34\\n', "defer h.bind.SetCtx(h.ctx)")
+            'persistent_keepalive_interval=34\\n', "defer h.bind.SetCtx(h.ctx)", 'h.tnet.DialContext(ctx, "tcp",',
+            "defer timer.SetTimeout(0)", ("type cache struct {", 0))
     require("proxy/wireguard/server.go", ('persistent_keepalive_interval=34\\n', 2))
     require("proxy/wireguard/netstack.go", "const netTunQueue = 2048", "make(chan *buf.Buffer, 256)", "return 64 // [WG-BATCH-",
             "effMTU := 1280", "if m, merr := tun.MTU(); merr == nil && m > 0 && m < effMTU {",
             "if maxMSS >= 536 && (pkt[ipHL+13]&0x06) == 0x02 {", "if uint16(vsum) == 0xffff {",
-            "waitDur := 35 * time.Millisecond",
-            "waitDur = 45 * time.Millisecond", "450 * time.Millisecond", ("1800*time.Millisecond", 2),
-            "stagger := time.NewTimer(220 * time.Millisecond)", "stagger.Reset(220 * time.Millisecond)", "xtun.NewStack(ctx,")
+            "450 * time.Millisecond", ("1800*time.Millisecond", 2), "xtun.NewStack(ctx,",
+            "tnet.dialResolvedTCP(ctx, host, uint16(port), acceptV4, acceptV6)", ("tnet.cache.", 0))
+    require("proxy/wireguard/zz_wg_resolve.go", "wait := 35 * time.Millisecond", "wait = 45 * time.Millisecond",
+            "3500*time.Millisecond", "close(f.done)", "UnwrapErr: ctx.Err()")
+    require("proxy/wireguard/zz_wg_dial.go", "const stagger = 220 * time.Millisecond", "const maxConc = 4",
+            "budget := 4 * time.Second", "time.Until(until)/time.Duration(waves)", "add(flight.final)", "[WG-DIAL-SLOW]")
+    bind = Path("proxy/wireguard/bind.go").read_text(encoding="utf-8")
+    if not bind.index("var cur net.PacketConn") < bind.index("case rep := <-shadowCh:") < bind.index("cur.ReadFrom(bufs[0])"):
+        raise RuntimeError("A handover can strand the queued Type 2 reply")
     require("proxy/wireguard/bind.go", "return 64 // [WG-BATCH-", "now.Sub(b.hsStartAt) < 4500*time.Millisecond",
+            "b.backoffPending(ch, until, time.Now())", "stillWaiting && wakeDev != nil",
             "b.hsStreak == 2 && (b.lastRebind.IsZero() || now.Sub(b.lastRebind) >= 6*time.Second)",
             "now.Sub(b.lastPayloadRxAt) <= 3500*time.Millisecond", "trueBlackhole := !hasRecentPayload && wRx == 0 && wTx >= 48",
             "now.Sub(b.lastHealAt) >= 45*time.Second", "now.Sub(b.lastRebind) >= 45*time.Second", ("ratioTrickle", 0),
             "if dyn := ewmaRTT + 180*time.Millisecond; dyn > shadowWait {", "if shadowWait > 650*time.Millisecond {",
             "copy(bufs[i][1:4], b.reserved[:])\n\t\t\t}\n\t\t}\n\t\treturn b.sendWGPacketBatch(c, bufs, dstUDP)",
-            "func (b *bind) maybeScheduleSmallDup(p []byte, addr net.Addr) {\n\treturn",
+            ("maybeScheduleSmallDup", 0), ("wgDupWorker", 0), ("wgDupItem", 0),
             "s.SetReadBuffer(12 * 1024 * 1024)", "s.SetWriteBuffer(12 * 1024 * 1024)")
     require("go.mod", "gvisor.dev/gvisor => ./_gvisor_patched", "golang.zx2c4.com/wireguard => ./_wg_patched")
+    require("_wg_patched/device/device.go", "wgRxLoss wgRxLossTracker", "device.wgRxLoss.reset()",
+            "sb.SetWGDevice(device)", ("RegisterFastHealDevice(", 0))
+    require("_wg_patched/device/fast_rekey.go", "r := &d.wgRxLoss", "r := &target.wgRxLoss",
+            ("wgFastHealDevs", 0), ("wgRxLossByKP", 0))
     require("_wg_patched/tun/netstack/tun.go", "tcpip.TCPRecovery(0)", "wgWrapBackpressureEP(dev.ep, 8192)", "12 * time.Millisecond")
     tcp = GV_DIR / "pkg/tcpip/transport/tcp"
     require(tcp / "snd.go", "InitialCwnd = 64")
@@ -169,8 +181,8 @@ def verify_outputs(profile, label):
     require("transport/internet/finalmask/noise/config.go", "wrapped.(*noiseConn).path = dialer.UDPPath")
     require("transport/internet/finalmask/noise/conn.go", "c.generation = c.path.Generation")
     templates = list(Path(FILES_DIR).glob("*/*.go"))
-    if len(templates) != 32:
-        raise RuntimeError(f"Expected 32 Go templates for {label}, found {len(templates)}")
+    if len(templates) != 36:
+        raise RuntimeError(f"Expected 36 Go templates for {label}, found {len(templates)}")
     for file in templates:
         dest = Path(TEMPLATES[file.parent.name]) / file.name
         if dest.read_text(encoding="utf-8") != file.read_text(encoding="utf-8"):

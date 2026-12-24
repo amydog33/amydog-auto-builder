@@ -4,8 +4,7 @@ import stat
 import subprocess
 
 from .common import (
-    add_wg_dial_budget,
-    fix_wg_dns_context_errors,
+    pinned_section,
     install_go_dir,
     install_go_file,
     normalize_authenticated_rx_hook,
@@ -224,17 +223,8 @@ def patch_warp_suite(
                         "\ttrickleHealAt      time.Time\n"
                         "\tlastNoiseAt        time.Time\n"
                         "\tnextNoiseDelay     time.Duration\n"
-                        "\tdupCh              chan wgDupItem\n"
-                        "\tdupTokens          float64\n"
-                        "\tdupLast            time.Time\n"
                         "\tshadowType2Ch      chan wgShadowReply\n"
                         "\tportRotateAt       time.Time\n"
-                        "\tdupBurstWinStart   time.Time\n"
-                        "\tdupBurstPkts       int\n"
-                        "\tdupBulkUntil       time.Time\n"
-                        "\tdupBurstWinNano    atomic.Int64\n"
-                        "\tdupBurstPktsA      atomic.Int32\n"
-                        "\tdupBulkUntilNano   atomic.Int64\n"
                         "\tcachedTxAddr       atomic.Pointer[wgCachedAddr]\n"
                         "\tcachedRxEP         atomic.Pointer[wgCachedRxEP]\n"
                         "}",
@@ -301,22 +291,12 @@ def patch_warp_suite(
 \tb.trickleHealAt = time.Time{}
 \tb.lastNoiseAt = time.Time{}
 \tb.nextNoiseDelay = 0
-\tdupCh := make(chan wgDupItem, 64)
-\tb.dupCh = dupCh
-\tb.dupTokens = wgDupSmallBurst
-\tb.dupLast = time.Time{}
-\tb.dupBurstWinStart = time.Time{}
-\tb.dupBurstPkts = 0
-\tb.dupBulkUntil = time.Time{}
-\tb.dupBurstWinNano.Store(0)
-\tb.dupBurstPktsA.Store(0)
-\tb.dupBulkUntilNano.Store(0)
 \tb.connRef.Store(&wgConnRef{pc: c, chained: isWGChainedConn(c), finalMask: b.hasFinalMask})
 \tb.nextNoiseAtNano.Store(0)
 \tb.portRotateAt = time.Now().Add(time.Duration(720+mrand.IntN(241)) * time.Second)
 \tshadowCh := make(chan wgShadowReply, 4)
 \tb.shadowType2Ch = shadowCh
-\tgo b.wgDupWorker(dupCh, ch)
+
 \tstartWGRouteWatcher(ch, b.onOSRouteChanged)
 
 \treturn []conn.ReceiveFunc{
@@ -329,6 +309,19 @@ def patch_warp_suite(
 \t\t\t\tcase <-ch:
 \t\t\t\t\treturn 0, net.ErrClosed
 \t\t\t\tdefault:
+\t\t\t\t}
+\t\t\t\t// Snapshot before draining: a concurrent handover either queues a
+\t\t\t\t// visible reply or wakes this exact socket via its read deadline.
+\t\t\t\tvar cur net.PacketConn
+\t\t\t\tif ref := b.connRef.Load(); ref != nil && ref.pc != nil {
+\t\t\t\t\tcur = ref.pc
+\t\t\t\t} else {
+\t\t\t\t\tb.mu.Lock()
+\t\t\t\t\tcur = b.PacketConn
+\t\t\t\t\tb.mu.Unlock()
+\t\t\t\t}
+\t\t\t\tif cur == nil {
+\t\t\t\t\treturn 0, net.ErrClosed
 \t\t\t\t}
 \t\t\t\t// [WG-BIND-V5.9.14] 批处理排空影子端口赢得的 Type 2 回包，降低唤醒次数
 \t\t\t\tbatchN := 0
@@ -355,17 +348,6 @@ def patch_warp_suite(
 \t\t\t\t\treturn batchN, nil
 \t\t\t\t}
 
-\t\t\t\tvar cur net.PacketConn
-\t\t\t\tif ref := b.connRef.Load(); ref != nil && ref.pc != nil {
-\t\t\t\t\tcur = ref.pc
-\t\t\t\t} else {
-\t\t\t\t\tb.mu.Lock()
-\t\t\t\t\tcur = b.PacketConn
-\t\t\t\t\tb.mu.Unlock()
-\t\t\t\t}
-\t\t\t\tif cur == nil {
-\t\t\t\t\treturn 0, net.ErrClosed
-\t\t\t\t}
 \t\t\t\tvar apBuf [64]netip.AddrPort
 \t\t\t\taps := apBuf[:]
 \t\t\t\tif len(bufs) > len(apBuf) {
@@ -612,7 +594,7 @@ def patch_warp_suite(
 \tisScheduledRotate := false
 \tvar trickleStamp time.Time
 \tvar sendCloseCh chan struct{}
-\tvar backoffWakeDelay time.Duration
+\tvar backoffWakeAt time.Time
 \tvar backoffWakeClose chan struct{}
 
 \tref := b.connRef.Load()
@@ -637,6 +619,8 @@ def patch_warp_suite(
 \t\tif !b.backoffUntil.IsZero() && now.Before(b.backoffUntil) {
 \t\t\tdropForBackoff = true
 \t\t} else if !b.rebinding {
+\t\t\t// A native retry may have consumed the deadline before the wake timer.
+\t\t\tb.backoffUntil = time.Time{}
 \t\t\tisWaveInFlight := !b.hsStartAt.IsZero() && now.Sub(b.hsStartAt) < 4500*time.Millisecond
 \t\t\tif !isWaveInFlight {
 \t\t\t\tb.hsStreak++
@@ -681,7 +665,7 @@ def patch_warp_suite(
 \t\t\t\tb.trickleTx = 0
 \t\t\t\tb.trickleRx = 0
 \t\t\t\tdropForBackoff = true
-\t\t\t\tbackoffWakeDelay = d
+\t\t\t\tbackoffWakeAt = b.backoffUntil
 \t\t\t\tbackoffWakeClose = b.closeCh
 \t\t\t\t_ = b.ewmaHealth.RecordFailure(now)
 \t\t\t\terrors.LogWarning(context.Background(), "[WG-BACKOFF] confirmed cooldown after 2 race cycles (stage "+strconv.Itoa(stage)+"), silent wait ", d)
@@ -839,10 +823,9 @@ def patch_warp_suite(
 \t\tb.mu.Unlock()
 \t}
 
-\tif backoffWakeDelay > 0 && backoffWakeClose != nil {
-\t\t// [V5.9.0] 消除 25s 握手恢复空窗：退避到期后主动触发新端口握手，无需傻等下一轮 5s 原生定时器
-\t\tgo func(d time.Duration, ch chan struct{}) {
-\t\t\tt := time.NewTimer(d + 150*time.Millisecond)
+\tif !backoffWakeAt.IsZero() && backoffWakeClose != nil {
+\t\tgo func(until time.Time, ch chan struct{}) {
+\t\t\tt := time.NewTimer(time.Until(until) + 150*time.Millisecond)
 \t\t\tdefer t.Stop()
 \t\t\tselect {
 \t\t\tcase <-ch:
@@ -850,17 +833,17 @@ def patch_warp_suite(
 \t\t\tcase <-t.C:
 \t\t\t}
 \t\t\tb.mu.Lock()
-\t\t\tstillWaiting := b.closeCh == ch && b.PacketConn != nil && b.rebindAfterBackoff && !b.backoffUntil.IsZero() && !time.Now().Before(b.backoffUntil)
+\t\t\tstillWaiting := b.backoffPending(ch, until, time.Now())
 \t\t\twakeDev := b.healDevice
 \t\t\tb.mu.Unlock()
-\t\t\tif stillWaiting {
+\t\t\tif stillWaiting && wakeDev != nil {
 \t\t\t\twgdevice.ForceHandshakeAfterBackoff(wakeDev)
 \t\t\t}
-\t\t}(backoffWakeDelay, backoffWakeClose)
+\t\t}(backoffWakeAt, backoffWakeClose)
 \t}
 
 \tif needDataHeal {
-\t\tif wgdevice.TriggerFastHandshake(healDevice) {
+\t\tif healDevice != nil && wgdevice.TriggerFastHandshake(healDevice) {
 \t\t\terrors.LogWarning(context.Background(), healLog)
 \t\t}
 \t\tif isTrickleTrigger {
@@ -931,18 +914,7 @@ const (
 \twgEnableJunk      = __JUNK__
 \twgEnableUDPBuf    = __UDPBUF__
 \twgEnableObfs      = __OBFS__
-\twgDupSmallMaxLen   = 352 // [V5.9.0 流畅交互保护] 适配0~96B AEAD轻量填充后的SYN/DNS/HTTP2，保护网页并发首包同时大流量自动退让
-\twgDupSmallRatePps  = 35
-\twgDupSmallBurst    = 16.0
-\twgDupSmallMinMs    = 12
-\twgDupSmallJitterMs = 13
 )
-
-type wgDupItem struct {
-\tdata   []byte
-\taddr   net.Addr
-\tsendAt time.Time
-}
 
 type wgShadowReply struct {
 \tdata []byte
@@ -1024,7 +996,14 @@ func (b *bind) parseWGAddrEndpoint(addr net.Addr) conn.Endpoint {
 \treturn nil
 }
 
-// onOSRouteChanged 在 OS 路由变化去抖后检查链路是否卡顿/退避；仅在异常时换口重握，绝不误杀健康连接。
+// Called with b.mu held. FinalMask forbids port changes but still needs a
+// same-port retry. A reply, another retry or a reopened bind invalidates this wake.
+func (b *bind) backoffPending(ch chan struct{}, until, now time.Time) bool {
+\treturn b.closeCh == ch && b.PacketConn != nil && !b.rebinding && !until.IsZero() &&
+\t\tb.backoffUntil.Equal(until) && !now.Before(until)
+}
+
+// onOSRouteChanged 在 OS 路由变化去抖后检查链路是否卡顿/退避；仅在异常时换口重握。
 func (b *bind) onOSRouteChanged() {
 \tnow := time.Now()
 \tb.mu.Lock()
@@ -1492,96 +1471,6 @@ func (b *bind) swapLocalUDP(ctx context.Context, logMsg string, notifyRoam bool,
 \treturn nil, rerr
 }
 
-func (b *bind) wgDupWorker(ch <-chan wgDupItem, closeCh <-chan struct{}) {
-\tfor {
-\t\tselect {
-\t\tcase <-closeCh:
-\t\t\treturn
-\t\tcase item := <-ch:
-\t\t\tif wait := time.Until(item.sendAt); wait > 0 {
-\t\t\t\tt := time.NewTimer(wait)
-\t\t\t\tselect {
-\t\t\t\tcase <-closeCh:
-\t\t\t\t\tt.Stop()
-\t\t\t\t\treturn
-\t\t\t\tcase <-t.C:
-\t\t\t\t}
-\t\t\t}
-\t\t\tvar pc net.PacketConn
-\t\t\tif ref := b.connRef.Load(); ref != nil && ref.pc != nil {
-\t\t\t\tpc = ref.pc
-\t\t\t} else {
-\t\t\t\tb.mu.Lock()
-\t\t\t\tpc = b.PacketConn
-\t\t\t\tb.mu.Unlock()
-\t\t\t}
-\t\t\tif pc != nil && item.addr != nil {
-\t\t\t\t_, _ = pc.WriteTo(item.data, item.addr)
-\t\t\t}
-\t\t}
-\t}
-}
-
-func (b *bind) maybeScheduleSmallDup(p []byte, addr net.Addr) {
-\treturn // [WG-BIND-V5.9.37] 禁用 Type4 重复包机制，消除 anti-replay 丢包与发包锁争抢
-\tif len(p) <= 32 || addr == nil {
-\t\treturn
-\t}
-\tnow := time.Now()
-\tnowNano := now.UnixNano()
-\twinStart := b.dupBurstWinNano.Load()
-\tif winStart == 0 || nowNano-winStart > int64(150*time.Millisecond) {
-\t\tif b.dupBurstWinNano.CompareAndSwap(winStart, nowNano) {
-\t\t\tb.dupBurstPktsA.Store(1)
-\t\t} else {
-\t\t\tb.dupBurstPktsA.Add(1)
-\t\t}
-\t} else if b.dupBurstPktsA.Add(1) > 28 {
-\t\t// [V5.9.26] 无锁突发退让：大流量高速传输 (>28包/150ms) 零锁直接跳过
-\t\tb.dupBulkUntilNano.Store(now.Add(450 * time.Millisecond).UnixNano())
-\t}
-\tif len(p) < 64 || len(p) > wgDupSmallMaxLen {
-\t\treturn
-\t}
-\tif bulkUntil := b.dupBulkUntilNano.Load(); bulkUntil > 0 && nowNano < bulkUntil {
-\t\treturn
-\t}
-
-\tb.mu.Lock()
-\thsInFlight := b.hsGen > b.hsAckedGen && !b.hsStartAt.IsZero() && now.Sub(b.hsStartAt) < 4800*time.Millisecond
-\tif b.dupCh == nil || hsInFlight || (!b.backoffUntil.IsZero() && now.Before(b.backoffUntil)) {
-\t\tb.mu.Unlock()
-\t\treturn
-\t}
-\tif b.dupLast.IsZero() {
-\t\tb.dupLast = now
-\t\tb.dupTokens = wgDupSmallBurst
-\t} else {
-\t\telapsed := now.Sub(b.dupLast).Seconds()
-\t\tif elapsed > 0 {
-\t\t\tb.dupTokens += elapsed * wgDupSmallRatePps
-\t\t\tif b.dupTokens > wgDupSmallBurst {
-\t\t\t\tb.dupTokens = wgDupSmallBurst
-\t\t\t}
-\t\t\tb.dupLast = now
-\t\t}
-\t}
-\tif b.dupTokens < 1.0 {
-\t\tb.mu.Unlock()
-\t\treturn
-\t}
-\tb.dupTokens -= 1.0
-\tch := b.dupCh
-\tb.mu.Unlock()
-
-\tcp := make([]byte, len(p))
-\tcopy(cp, p)
-\tselect {
-\tcase ch <- wgDupItem{data: cp, addr: addr, sendAt: now.Add(time.Duration(wgDupSmallMinMs+mrand.IntN(wgDupSmallJitterMs)) * time.Millisecond)}:
-\tdefault:
-\t}
-}
-
 func (b *bind) isHSActive(gen uint64) (net.PacketConn, bool) {
 \tb.mu.Lock()
 \tdefer b.mu.Unlock()
@@ -1939,11 +1828,7 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t\t\tb.maybeSendWGNoise(addr)
 \t\t\t}
 \t\t}
-\t\twn, werr := c.WriteTo(p, addr)
-\t\tif werr == nil {
-\t\t\tb.maybeScheduleSmallDup(p, addr)
-\t\t}
-\t\treturn wn, werr
+\t\treturn c.WriteTo(p, addr)
 \t}
 \t// Type 1 握手包（此时 reserved 已由 Send 写入）：无 FinalMask 时主口首包 QUIC+CPS 前置伪装 + 3 波次双口竞速；有 FinalMask 时尊重外层伪装不叠加假包
 \tif len(p) == 148 && p[0] == 1 {
@@ -2179,14 +2064,16 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     dev_changed = True
                 else:
                     raise RuntimeError(f"❌ [WARP/FastRekey] 未能在 {dev_go_path} 匹配 SetWGDevice 注入锚点")
-            if "RegisterFastHealDevice(device)" not in dev_code:
-                anchor = "\treturn device\n}"
-                if anchor in dev_code:
-                    dev_code = dev_code.replace(
-                        anchor,
-                        "\tRegisterFastHealDevice(device)\n\treturn device\n}",
-                        1,
-                    )
+            if "RegisterFastHealDevice(device)" in dev_code:
+                raise RuntimeError(f"{dev_go_path} 含旧版全局设备表，请用干净依赖重建")
+            for anchor, updated in (
+                ("type Device struct {\n", "type Device struct {\n\twgRxLoss wgRxLossTracker\n"),
+                ("\tdevice.rate.limiter.Close()\n", "\tdevice.rate.limiter.Close()\n\tdevice.wgRxLoss.reset()\n"),
+            ):
+                if updated not in dev_code:
+                    if dev_code.count(anchor) != 1:
+                        raise RuntimeError(f"{dev_go_path} 的实例统计锚点已变化: {anchor!r}")
+                    dev_code = dev_code.replace(anchor, updated, 1)
                     dev_changed = True
             if dev_changed:
                 write_text_transaction({dev_go_path: dev_code})
@@ -2266,83 +2153,29 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                 ns_code = f.read()
             ns_changed = False
 
-            if "[WG-NETSTACK-V5.9.14]" in ns_code:
-                print(f"  ✔ [WARP/NetstackV5.9.14] {ns_path} 已包含本版 SWR 缓存与拨号策略 (幂等跳过)")
+            if "[WG-NETSTACK-V5.9.79]" in ns_code:
+                print(f"  ✔ [WARP/NetstackV5.9.79] {ns_path} 已包含本版 SWR 缓存与拨号策略 (幂等跳过)")
             else:
                 if "[WG-NETSTACK-V" in ns_code:
                     raise RuntimeError(f"{ns_path} 包含旧版 Netstack 补丁，请用干净的上游源码重建，避免混合版本")
                 ns_replacements = [
-                    # 1) Net 结构体增加 Singleflight 去重字段
-                    (
-                        "\thasV4, hasV6           bool\n\tcache                  cache\n}",
-                        "\thasV4, hasV6           bool\n"
-                        "\tcache                  cache\n"
-                        "\tsfMu                   sync.Mutex\n"
-                        "\tsfMap                  map[string]*wgDNSFlight\n"
-                        "\tstaleMu                sync.RWMutex\n"
-                        "\tstaleMap               map[string]wgDNSStaleEntry\n"
-                        "}\n\n"
-                        "type wgDNSFlight struct {\n"
-                        "\tdone  chan struct{}\n"
-                        "\taddrs []string\n"
-                        "\terr   error\n"
-                        "}\n\n"
-                        "type wgDNSStaleEntry struct {\n"
-                        "\taddrs     []string\n"
-                        "\tstaleAt   time.Time\n"
-                        "\texpiresAt time.Time\n"
-                        "}\n\n"
-                        "func (tnet *Net) lookupStaleCache(host string) (addrs []string, fresh bool, ok bool) {\n"
-                        "\tnow := time.Now()\n"
-                        "\ttnet.staleMu.RLock()\n"
-                        "\tent, found := tnet.staleMap[host]\n"
-                        "\ttnet.staleMu.RUnlock()\n"
-                        "\tif !found || len(ent.addrs) == 0 {\n"
-                        "\t\treturn nil, false, false\n"
-                        "\t}\n"
-                        "\tif !now.Before(ent.expiresAt) {\n"
-                        "\t\ttnet.staleMu.Lock()\n"
-                        "\t\tif cur, ok2 := tnet.staleMap[host]; ok2 && !now.Before(cur.expiresAt) {\n"
-                        "\t\t\tdelete(tnet.staleMap, host)\n"
-                        "\t\t}\n"
-                        "\t\ttnet.staleMu.Unlock()\n"
-                        "\t\treturn nil, false, false\n"
-                        "\t}\n"
-                        "\tcp := append([]string(nil), ent.addrs...)\n"
-                        "\treturn cp, now.Before(ent.staleAt), true\n"
-                        "}\n\n"
-                        "func (tnet *Net) saveStaleCache(host string, addrs []string) {\n"
-                        "\tif host == \"\" || len(addrs) == 0 {\n"
-                        "\t\treturn\n"
-                        "\t}\n"
-                        "\tnow := time.Now()\n"
-                        "\tcp := append([]string(nil), addrs...)\n"
-                        "\ttnet.staleMu.Lock()\n"
-                        "\tif tnet.staleMap == nil {\n"
-                        "\t\ttnet.staleMap = make(map[string]wgDNSStaleEntry)\n"
-                        "\t}\n"
-                        "\tif len(tnet.staleMap) >= 512 {\n"
-                        "\t\tfor k, v := range tnet.staleMap {\n"
-                        "\t\t\tif !now.Before(v.expiresAt) {\n"
-                        "\t\t\t\tdelete(tnet.staleMap, k)\n"
-                        "\t\t\t}\n"
-                        "\t\t}\n"
-                        "\t\tif len(tnet.staleMap) >= 512 {\n"
-                        "\t\t\tremoved := 0\n"
-                        "\t\t\tfor k := range tnet.staleMap {\n"
-                        "\t\t\t\tdelete(tnet.staleMap, k)\n"
-                        "\t\t\t\tremoved++\n"
-                        "\t\t\t\tif removed >= 64 {\n"
-                        "\t\t\t\t\tbreak\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t}\n"
-                        "\t\t}\n"
-                        "\t}\n"
-                        "\ttnet.staleMap[host] = wgDNSStaleEntry{addrs: cp, staleAt: now.Add(120 * time.Second), expiresAt: now.Add(10 * time.Minute)}\n"
-                        "\ttnet.staleMu.Unlock()\n"
-                        "}",
-                    ),
-                    # 2) tryOneName 增加 350ms DNS 对冲补查 (正常 ~211ms 零多余包，丢包 350ms 并发补查备用服务器)
+                    ('\t"strings"\n', ''),
+                    ("\tcache                  cache\n", "\tresolver               wgResolver\n"),
+                    (pinned_section(ns_code, "func (tnet *Net) LookupContextHost(", "func partialDeadline(",
+                                    "a06692241a506711037fec55174bdd4ff1a01c8482652862a226515a52f2e7bf"), ""),
+                    (pinned_section(ns_code, "func partialDeadline(", "var protoSplitter",
+                                    "be8f4f1ee8cf042526e3380343ee1e08869ca00e5840eb677f401ca68328dfb4"), ""),
+                    (pinned_section(ns_code, "\t\tdialCtx := ctx", "\t\tvar c net.Conn\n\t\tswitch matches",
+                                    "c611aabdfcb8159bbce8d20e469f57cd6e763c0eaa0ad9d9747cb5adbfdead3a"), ""),
+                    ("for i, addr := range addrs {", "for _, addr := range addrs {"),
+                    ("\tallAddr, err := tnet.LookupContextHost(ctx, host)",
+                     '\tif matches[1] == "tcp" {\n'
+                     '\t\treturn tnet.dialResolvedTCP(ctx, host, uint16(port), acceptV4, acceptV6)\n'
+                     '\t}\n\tallAddr, err := tnet.LookupContextHost(ctx, host)'),
+                    ('\t\tcase "tcp":\n\t\t\tc, err = tnet.DialContextTCPAddrPort(dialCtx, addr)\n', ''),
+                    ('\t\t\terr := c.SetDeadline(d)\n\t\t\tif err != nil {',
+                     '\t\t\terr := c.SetDeadline(d)\n\t\t\tif err != nil {\n\t\t\t\t_ = c.Close()'),
+                    # Preserve the existing primary/hedged DNS exchange.
                     (
                         "\tfor i := 0; i < 2; i++ {\n"
                         "\t\tfor _, server := range tnet.dnsServers {\n"
@@ -2356,7 +2189,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\tif len(usable) == 0 {\n"
                         "\t\tusable = tnet.dnsServers\n"
                         "\t}\n"
-                        "\t// [WG-NETSTACK-V5.9.14] [V5.9.59] 450ms 对冲补查 + 1800ms 单次超时：适配 236~378ms RTT 节点避免 280ms 误触发双发与 1.48s 早产 DNS 超时\n"
+                        "\t// [WG-NETSTACK-V5.9.79] [V5.9.59] 450ms 对冲补查 + 1800ms 单次超时：适配 236~378ms RTT 节点避免 280ms 误触发双发与 1.48s 早产 DNS 超时\n"
                         "\tfallbackServers := usable\n"
                         "\tif len(usable) >= 1 {\n"
                         "\t\ttype hedgeRes struct {\n"
@@ -2419,7 +2252,9 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\t\t\t\thedgeErr = &net.DNSError{Err: cerr.Error(), Name: name, Server: hr.srv}\n"
                         "\t\t\t\t}\n"
                         "\t\t\t} else if hedgeErr == nil {\n"
-                        "\t\t\t\thedgeErr = &net.DNSError{Err: hr.err.Error(), Name: name, Server: hr.srv}\n"
+                        "\t\t\t\tde := &net.DNSError{UnwrapErr: hr.err, Err: hr.err.Error(), Name: name, Server: hr.srv}\n"
+                        "\t\t\t\tif e, ok := hr.err.(net.Error); ok { de.IsTimeout = e.Timeout() }\n"
+                        "\t\t\t\thedgeErr = de\n"
                         "\t\t\t}\n"
                         "\t\t\tif !hedged && ctx.Err() == nil {\n"
                         "\t\t\t\thedged = true\n"
@@ -2443,348 +2278,13 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                         "\t\tfor _, server := range fallbackServers {\n"
                         "\t\t\tp, h, err := tnet.exchange(ctx, server, q, 1800*time.Millisecond /* [WG-DNS-1800MS] */)",
                     ),
-                    # 3) LookupContextHost 入口增加 Singleflight 去重 (同毫秒并发请求共享 1 次查询)
-                    (
-                        "\tif !isDomainName(host) {\n"
-                        "\t\treturn nil, &net.DNSError{Err: errNoSuchHost.Error(), Name: host, IsNotFound: true}\n"
-                        "\t}",
-                        "\tif !isDomainName(host) {\n"
-                        "\t\treturn nil, &net.DNSError{Err: errNoSuchHost.Error(), Name: host, IsNotFound: true}\n"
-                        "\t}\n"
-                        "\tif cached, fresh, hit := tnet.lookupStaleCache(host); hit {\n"
-                        "\t\tif !fresh {\n"
-                        "\t\t\ttnet.sfMu.Lock()\n"
-                        "\t\t\tif _, inFlight := tnet.sfMap[host]; !inFlight {\n"
-                        "\t\t\t\tbgF := &wgDNSFlight{done: make(chan struct{})}\n"
-                        "\t\t\t\tif tnet.sfMap == nil {\n"
-                        "\t\t\t\t\ttnet.sfMap = make(map[string]*wgDNSFlight)\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t\ttnet.sfMap[host] = bgF\n"
-                        "\t\t\t\ttnet.sfMu.Unlock()\n"
-                        "\t\t\t\tgo func(bgHost string, fl *wgDNSFlight) {\n"
-                        "\t\t\t\t\tlCtx, lCancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)\n"
-                        "\t\t\t\t\taddrs, err := tnet.lookupHostInner(lCtx, bgHost)\n"
-                        "\t\t\t\t\tlCancel()\n"
-                        "\t\t\t\t\tif err == nil && len(addrs) > 0 {\n"
-                        "\t\t\t\t\t\ttnet.saveStaleCache(bgHost, addrs)\n"
-                        "\t\t\t\t\t}\n"
-                        "\t\t\t\t\tfl.addrs, fl.err = addrs, err\n"
-                        "\t\t\t\t\ttnet.sfMu.Lock()\n"
-                        "\t\t\t\t\tif tnet.sfMap[bgHost] == fl {\n"
-                        "\t\t\t\t\t\tdelete(tnet.sfMap, bgHost)\n"
-                        "\t\t\t\t\t}\n"
-                        "\t\t\t\t\ttnet.sfMu.Unlock()\n"
-                        "\t\t\t\t\tclose(fl.done)\n"
-                        "\t\t\t\t}(host, bgF)\n"
-                        "\t\t\t} else {\n"
-                        "\t\t\t\ttnet.sfMu.Unlock()\n"
-                        "\t\t\t}\n"
-                        "\t\t}\n"
-                        "\t\treturn cached, nil\n"
-                        "\t}\n"
-                        "\ttnet.sfMu.Lock()\n"
-                        "\tif f, ok := tnet.sfMap[host]; ok {\n"
-                        "\t\ttnet.sfMu.Unlock()\n"
-                        "\t\tselect {\n"
-                        "\t\tcase <-f.done:\n"
-                        "\t\t\treturn f.addrs, f.err\n"
-                        "\t\tcase <-ctx.Done():\n"
-                        "\t\t\treturn nil, ctx.Err()\n"
-                        "\t\t}\n"
-                        "\t}\n"
-                        "\tf := &wgDNSFlight{done: make(chan struct{})}\n"
-                        "\tif tnet.sfMap == nil {\n"
-                        "\t\ttnet.sfMap = make(map[string]*wgDNSFlight)\n"
-                        "\t}\n"
-                        "\ttnet.sfMap[host] = f\n"
-                        "\ttnet.sfMu.Unlock()\n"
-                        "\tgo func(flightCtx context.Context) {\n"
-                        "\t\tlookupCtx, lookupCancel := context.WithTimeout(flightCtx, 3500*time.Millisecond)\n"
-                        "\t\taddrs, err := tnet.lookupHostInner(lookupCtx, host)\n"
-                        "\t\tlookupCancel()\n"
-                        "\t\tif err == nil && len(addrs) > 0 {\n"
-                        "\t\t\ttnet.saveStaleCache(host, addrs)\n"
-                        "\t\t}\n"
-                        "\t\tf.addrs, f.err = addrs, err\n"
-                        "\t\ttnet.sfMu.Lock()\n"
-                        "\t\tif tnet.sfMap[host] == f {\n"
-                        "\t\t\tdelete(tnet.sfMap, host)\n"
-                        "\t\t}\n"
-                        "\t\ttnet.sfMu.Unlock()\n"
-                        "\t\tclose(f.done)\n"
-                        "\t}(context.WithoutCancel(ctx))\n"
-                        "\tselect {\n"
-                        "\tcase <-f.done:\n"
-                        "\t\treturn f.addrs, f.err\n"
-                        "\tcase <-ctx.Done():\n"
-                        "\t\treturn nil, ctx.Err()\n"
-                        "\t}\n"
-                        "}\n\n"
-                        "func (tnet *Net) lookupHostInner(ctx context.Context, host string) ([]string, error) {",
-                    ),
-                    # 4) 保留原双栈收集余量，避免只有 IPv6 先返回时过早放弃 IPv4。
-                    (
-                        "\tlane := make(chan result, lanes)\n"
-                        "\tvar lastErr error\n"
-                        "\tif tnet.hasV4 {\n"
-                        "\t\tgo func() {\n"
-                        '\t\t\tp, server, err := tnet.tryOneName(ctx, host+".", dnsmessage.TypeA)\n'
-                        "\t\t\tlane <- result{p, server, err}\n"
-                        "\t\t}()\n"
-                        "\t}\n"
-                        "\tif tnet.hasV6 {\n"
-                        "\t\tgo func() {\n"
-                        '\t\t\tp, server, err := tnet.tryOneName(ctx, host+".", dnsmessage.TypeAAAA)\n'
-                        "\t\t\tlane <- result{p, server, err}\n"
-                        "\t\t}()\n"
-                        "\t}\n"
-                        "\tttl := uint32(300)\n"
-                        "\tfor l := 0; l < lanes; l++ {\n"
-                        "\t\tresult := <-lane",
-                        "\tlane := make(chan result, lanes)\n"
-                        "\tqCtx, qCancel := context.WithCancel(ctx)\n"
-                        "\tdefer qCancel()\n"
-                        "\tvar lastErr error\n"
-                        "\tif tnet.hasV4 {\n"
-                        "\t\tgo func() {\n"
-                        '\t\t\tp, server, err := tnet.tryOneName(qCtx, host+".", dnsmessage.TypeA)\n'
-                        "\t\t\tlane <- result{p, server, err}\n"
-                        "\t\t}()\n"
-                        "\t}\n"
-                        "\tif tnet.hasV6 {\n"
-                        "\t\tgo func() {\n"
-                        '\t\t\tp, server, err := tnet.tryOneName(qCtx, host+".", dnsmessage.TypeAAAA)\n'
-                        "\t\t\tlane <- result{p, server, err}\n"
-                        "\t\t}()\n"
-                        "\t}\n"
-                        "\tttl := uint32(300)\n"
-                        "collectLoop:\n"
-                        "\tfor l := 0; l < lanes; l++ {\n"
-                        "\t\tvar r result\n"
-                        "\t\tif l > 0 && len(addrsV4)+len(addrsV6) > 0 {\n"
-                        "\t\t\twaitDur := 35 * time.Millisecond\n"
-                        "\t\t\tif len(addrsV4) == 0 {\n"
-                        "\t\t\t\twaitDur = 45 * time.Millisecond /* [WG-DNS-FAST-V5.9.37] 缩短单向等待，遵循 RFC 8305 避免拖慢仅纯 v6/v4 网页响应 */\n"
-                        "\t\t\t}\n"
-                        "\t\t\ttimer := time.NewTimer(waitDur)\n"
-                        "\t\t\tselect {\n"
-                        "\t\t\tcase r = <-lane:\n"
-                        "\t\t\t\ttimer.Stop()\n"
-                        "\t\t\tcase <-timer.C:\n"
-                        "\t\t\t\tqCancel()\n"
-                        "\t\t\t\tbreak collectLoop\n"
-                        "\t\t\t}\n"
-                        "\t\t} else {\n"
-                        "\t\t\tr = <-lane\n"
-                        "\t\t}\n"
-                        "\t\tresult := r",
-                    ),
-                    # 5) IPv4 优先交错排序 ([v4_0, v6_0, v4_1, v6_1...])
-                    (
-                        "\tvar addrs []netip.Addr\n"
-                        "\tif tnet.hasV6 {\n"
-                        "\t\taddrs = append(addrsV6, addrsV4...)\n"
-                        "\t} else {\n"
-                        "\t\taddrs = append(addrsV4, addrsV6...)\n"
-                        "\t}",
-                        "\taddrs := make([]netip.Addr, 0, len(addrsV4)+len(addrsV6))\n"
-                        "\tfor idx := 0; idx < len(addrsV4) || idx < len(addrsV6); idx++ {\n"
-                        "\t\tif idx < len(addrsV4) {\n"
-                        "\t\t\taddrs = append(addrs, addrsV4[idx])\n"
-                        "\t\t}\n"
-                        "\t\tif idx < len(addrsV6) {\n"
-                        "\t\t\taddrs = append(addrs, addrsV6[idx])\n"
-                        "\t\t}\n"
-                        "\t}",
-                    ),
-                    # 6) 60s 最小内存 DNS 缓存 (兼顾 211ms 高延迟命中率与 CDN 节点新鲜度)
-                    (
-                        "\ttnet.cache.Cache(host, saddrs, ttl)",
-                        "\tif ttl < 60 {\n"
-                        "\t\tttl = 60\n"
-                        "\t}\n"
-                        "\tcacheTTL := ttl\n"
-                        "\tif cacheTTL > 180 {\n"
-                        "\t\tcacheTTL = 180\n"
-                        "\t}\n"
-                        "\ttnet.cache.Cache(host, saddrs, cacheTTL)\n"
-                        "\ttnet.saveStaleCache(host, saddrs)",
-                    ),
-                    # 7) DialContext TCP 并发竞速：220ms 启动下一候选，最多同时四条，失败即补位，直接返回原生 net.Conn（V5.9.54 回退包装与 90ms 激进发包）。
-                    (
-                        "\tvar firstErr error\n"
-                        "\tfor i, addr := range addrs {",
-                        "\tif matches[1] == \"tcp\" && len(addrs) == 1 {\n"
-                        "\t\tc, err := tnet.DialContextTCPAddrPort(ctx, addrs[0])\n"
-                        "\t\tif err != nil {\n"
-                        "\t\t\treturn nil, err\n"
-                        "\t\t}\n"
-                        "\t\treturn c, nil\n"
-                        "\t}\n"
-                        "\tif matches[1] == \"tcp\" && len(addrs) > 1 {\n"
-                        "\t\tconst maxConc = 4\n"
-                        "\t\ttype dialRes struct {\n"
-                        "\t\t\tc   net.Conn\n"
-                        "\t\t\terr error\n"
-                        "\t\t\tidx int\n"
-                        "\t\t}\n"
-                        "\t\traceCtx, raceCancel := context.WithCancel(ctx)\n"
-                        "\t\tdefer raceCancel()\n"
-                        "\t\tdoneCh := make(chan struct{})\n"
-                        "\t\tdefer close(doneCh)\n"
-                        "\t\tresCh := make(chan dialRes)\n"
-                        "\t\tmapCtxErr := func(err error) error {\n"
-                        "\t\t\tif err == context.Canceled {\n"
-                        "\t\t\t\terr = errCanceled\n"
-                        "\t\t\t} else if err == context.DeadlineExceeded {\n"
-                        "\t\t\t\terr = errTimeout\n"
-                        "\t\t\t}\n"
-                        "\t\t\treturn &net.OpError{Op: \"dial\", Err: err}\n"
-                        "\t\t}\n"
-                        "\t\tpromoteWin := func(winIdx int) {\n"
-                        "\t\t\tif winIdx <= 0 || winIdx >= len(addrs) {\n"
-                        "\t\t\t\treturn\n"
-                        "\t\t\t}\n"
-                        "\t\t\tpromoted := make([]string, 0, len(addrs)+4)\n"
-                        "\t\t\tseen := make(map[string]struct{}, len(addrs)+4)\n"
-                        "\t\t\twinIP := addrs[winIdx].Addr().String()\n"
-                        "\t\t\tpromoted = append(promoted, winIP)\n"
-                        "\t\t\tseen[winIP] = struct{}{}\n"
-                        "\t\t\tfor j, ap := range addrs {\n"
-                        "\t\t\t\tif j == winIdx {\n"
-                        "\t\t\t\t\tcontinue\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t\ts := ap.Addr().String()\n"
-                        "\t\t\t\tif _, ok := seen[s]; !ok {\n"
-                        "\t\t\t\t\tpromoted = append(promoted, s)\n"
-                        "\t\t\t\t\tseen[s] = struct{}{}\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t}\n"
-                        "\t\t\tif !acceptV4 || !acceptV6 {\n"
-                        "\t\t\t\tif prev, _, hit := tnet.lookupStaleCache(host); hit {\n"
-                        "\t\t\t\t\tfor _, s := range prev {\n"
-                        "\t\t\t\t\t\tif _, ok := seen[s]; !ok {\n"
-                        "\t\t\t\t\t\t\tpromoted = append(promoted, s)\n"
-                        "\t\t\t\t\t\t\tseen[s] = struct{}{}\n"
-                        "\t\t\t\t\t\t}\n"
-                        "\t\t\t\t\t}\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t}\n"
-                        "\t\t\ttnet.cache.Cache(host, promoted, 180)\n"
-                        "\t\t\ttnet.saveStaleCache(host, promoted)\n"
-                        "\t\t}\n"
-                        "\t\tinFlight := 0\n"
-                        "\t\tnextIdx := 0\n"
-                        "\t\tstartDial := func(targetIdx int) {\n"
-                        "\t\t\ttarget := addrs[targetIdx]\n"
-                        "\t\t\tinFlight++\n"
-                        "\t\t\tgo func() {\n"
-                        "\t\t\t\tc, err := tnet.DialContextTCPAddrPort(raceCtx, target)\n"
-                        "\t\t\t\tif err == nil {\n"
-                        "\t\t\t\t\t// 无缓冲同步交接：先交给主协调者，主协调者收到后再 cancel；交接失败则本协程立即关闭连接\n"
-                        "\t\t\t\t\tselect {\n"
-                        "\t\t\t\t\tcase resCh <- dialRes{c: c, idx: targetIdx}:\n"
-                        "\t\t\t\t\tcase <-doneCh:\n"
-                        "\t\t\t\t\t\t_ = c.Close()\n"
-                        "\t\t\t\t\t}\n"
-                        "\t\t\t\t\treturn\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t\tselect {\n"
-                        "\t\t\t\tcase resCh <- dialRes{err: err, idx: targetIdx}:\n"
-                        "\t\t\t\tcase <-doneCh:\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t}()\n"
-                        "\t\t}\n"
-                        "\t\tstartDial(0)\n"
-                        "\t\tnextIdx = 1\n"
-                        "\t\tstagger := time.NewTimer(220 * time.Millisecond)\n"
-                        "\t\tstaggerActive := true\n"
-                        "\t\tstopStagger := func() {\n"
-                        "\t\t\tif staggerActive {\n"
-                        "\t\t\t\tif !stagger.Stop() {\n"
-                        "\t\t\t\t\tselect {\n"
-                        "\t\t\t\t\tcase <-stagger.C:\n"
-                        "\t\t\t\t\tdefault:\n"
-                        "\t\t\t\t\t}\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t\tstaggerActive = false\n"
-                        "\t\t\t}\n"
-                        "\t\t}\n"
-                        "\t\tresetStagger := func() {\n"
-                        "\t\t\tstopStagger()\n"
-                        "\t\t\tstagger.Reset(220 * time.Millisecond)\n"
-                        "\t\t\tstaggerActive = true\n"
-                        "\t\t}\n"
-                        "\t\tdefer stopStagger()\n"
-                        "\t\tvar heErr error\n"
-                        "\t\tfor inFlight > 0 {\n"
-                        "\t\t\tvar staggerC <-chan time.Time\n"
-                        "\t\t\tif staggerActive && nextIdx < len(addrs) && inFlight < maxConc {\n"
-                        "\t\t\t\tstaggerC = stagger.C\n"
-                        "\t\t\t}\n"
-                        "\t\t\tselect {\n"
-                        "\t\t\tcase r := <-resCh:\n"
-                        "\t\t\t\tinFlight--\n"
-                        "\t\t\t\tif r.c != nil {\n"
-                        "\t\t\t\t\tpromoteWin(r.idx)\n"
-                        "\t\t\t\t\treturn r.c, nil\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t\tif heErr == nil {\n"
-                        "\t\t\t\t\theErr = r.err\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t\tif ctx.Err() != nil {\n"
-                        "\t\t\t\t\treturn nil, mapCtxErr(ctx.Err())\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t\tif nextIdx < len(addrs) && inFlight < maxConc {\n"
-                        "\t\t\t\t\tstartDial(nextIdx)\n"
-                        "\t\t\t\t\tnextIdx++\n"
-                        "\t\t\t\t\tif nextIdx < len(addrs) && inFlight < maxConc {\n"
-                        "\t\t\t\t\t\tresetStagger()\n"
-                        "\t\t\t\t\t} else {\n"
-                        "\t\t\t\t\t\tstopStagger()\n"
-                        "\t\t\t\t\t}\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\tcase <-staggerC:\n"
-                        "\t\t\t\tstaggerActive = false\n"
-                        "\t\t\t\tif ctx.Err() != nil {\n"
-                        "\t\t\t\t\treturn nil, mapCtxErr(ctx.Err())\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\t\tif nextIdx < len(addrs) && inFlight < maxConc {\n"
-                        "\t\t\t\t\tstartDial(nextIdx)\n"
-                        "\t\t\t\t\tnextIdx++\n"
-                        "\t\t\t\t\tif nextIdx < len(addrs) && inFlight < maxConc {\n"
-                        "\t\t\t\t\t\tresetStagger()\n"
-                        "\t\t\t\t\t}\n"
-                        "\t\t\t\t}\n"
-                        "\t\t\tcase <-ctx.Done():\n"
-                        "\t\t\t\treturn nil, mapCtxErr(ctx.Err())\n"
-                        "\t\t\t}\n"
-                        "\t\t}\n"
-                        "\t\tif heErr == nil {\n"
-                        "\t\t\theErr = &net.OpError{Op: \"dial\", Err: errMissingAddress}\n"
-                        "\t\t}\n"
-                        "\t\treturn nil, heErr\n"
-                        "\t}\n"
-                        "\tvar firstErr error\n"
-                        "\tfor i, addr := range addrs {",
-                    ),
                 ]
-                if all(old in ns_code for old, _ in ns_replacements):
-                    for old, new in ns_replacements:
-                        ns_code = ns_code.replace(old, new, 1)
-                    ns_changed = True
-                    print(f"  ✔ [WARP/NetstackV5.9.14] {ns_path}: Singleflight + SWR，DNS 1800ms/450ms 对冲，双栈 35/45ms，Happy Eyeballs 220ms")
-                else:
-                    missing = [idx for idx, (old, _) in enumerate(ns_replacements, 1) if old not in ns_code]
-                    raise RuntimeError(f"[WARP/NetstackV583] {ns_path} 锚点 {missing} 未匹配，停止构建")
-
-            budget_code = add_wg_dial_budget(ns_code)
-            ns_changed = ns_changed or budget_code != ns_code
-            ns_code = budget_code
-
-            dns_code = fix_wg_dns_context_errors(ns_code)
-            ns_changed = ns_changed or dns_code != ns_code
-            ns_code = dns_code
+                for old, new in ns_replacements:
+                    if ns_code.count(old) != 1:
+                        raise RuntimeError(f"{ns_path}: missing or duplicate netstack anchor: {old[:76]!r}")
+                    ns_code = ns_code.replace(old, new, 1)
+                ns_changed = True
+                print(f"  ✔ [WARP/NetstackV5.9.79] {ns_path}: 共享双栈解析、在途地址更新与 TCP 竞速")
 
             if "[WG-TUNQ-PRIO-V5.9.34]" in ns_code:
                 print(f"  ✔ [WARP/NetstackQ] {ns_path} 已包含 V5.9.32 64包批读+低膨胀零乱序双优先级出口队列 (幂等跳过)")

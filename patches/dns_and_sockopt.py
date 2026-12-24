@@ -1,7 +1,7 @@
 import hashlib
 import os
 
-from .common import checked_rewrite, install_go_file, write_text_transaction
+from .common import checked_rewrite, install_go_file, pinned_section, write_text_transaction
 
 
 def _patch_dns_sorter(path):
@@ -210,7 +210,13 @@ def patch_dns_and_wg_domain_v585():
                 + "}"
                 + pcc_unwrap_methods
             )
+            old_cache = pinned_section(ccode, "type entry struct {", "type blockup struct {",
+                                       "1b575c93c3c3ae509e12b88d704d59d3f9366268c3813fe85087480a73f9649d")
+            timer = "\ttimer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)"
             pairs = [(old_proc, new_proc), (old_dial, new_dial), (old_udp_dial, new_udp_dial),
+                     ('h.tnet.Dial("tcp", ob.Target.NetAddr())', 'h.tnet.DialContext(ctx, "tcp", ob.Target.NetAddr())'),
+                     (timer, timer + "\n\tdefer timer.SetTimeout(0) // release the inactivity timer on early dial failure too"),
+                     (old_cache, "// WireGuard DNS cache and shared lookups live in zz_wg_resolve.go.\n"),
                      (old_reserved, new_reserved), (old_pcc, new_pcc)]
             write_text_transaction({wg_client_path: checked_rewrite(wg_client_path, pairs)})
 

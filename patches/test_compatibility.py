@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from .common import checked_rewrite
+from .common import checked_rewrite, pinned_section
 from .compatibility import require, verify_inputs
 from .dns_and_sockopt import _patch_race_dial
 from .routed_vless import patch_routed_vless
@@ -14,6 +14,20 @@ from .routed_vless import patch_routed_vless
 class PatchGuards(unittest.TestCase):
     def test_upstream(self):
         verify_inputs()
+
+    def test_wireguard_sections(self):
+        for name, start, end, digest in (
+            ("client.go", "type entry struct {", "type blockup struct {",
+             "1b575c93c3c3ae509e12b88d704d59d3f9366268c3813fe85087480a73f9649d"),
+            ("netstack.go", "func (tnet *Net) LookupContextHost(", "func partialDeadline(",
+             "a06692241a506711037fec55174bdd4ff1a01c8482652862a226515a52f2e7bf"),
+        ):
+            text = (Path("proxy/wireguard") / name).read_text(encoding="utf-8")
+            section = pinned_section(text, start, end, digest)
+            self.assertTrue(section.startswith(start))
+            for bad in (text + end, text + start, text.replace(section, ""), text.replace(start, start + " ")):
+                with self.subTest(name=name), self.assertRaises(RuntimeError):
+                    pinned_section(bad, start, end, digest)
 
     def test_partial_or_repeated_rewrite(self):
         pairs = [("first()", "first(1)"), ("second()", "second(2)")]

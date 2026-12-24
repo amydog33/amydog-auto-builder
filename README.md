@@ -2,12 +2,23 @@
 
 ## Windows profile build and release
 
-- 固定上游：XTLS/Xray-core `v26.12.22`；当前补丁版本：`V5.9.78`；目标平台：Windows amd64。
+- 固定上游：XTLS/Xray-core `v26.12.22`；当前补丁版本：`V5.9.79`；目标平台：Windows amd64。
 - `main` 是公共补丁源码、测试和构建逻辑的唯一维护位置。构建使用 [v26.12.22 对应的上游提交](https://github.com/XTLS/Xray-core/commit/cb0b20ee851d7fd68a903756b0c6ae3cd6486349)，校验三份产物的上游提交、`main` 提交和补丁指纹。
 - `windows-stable-v5968`、`windows-high-throughput-v5968`、`windows-weak-network-v5968` 只保留 profile 对应的触发工作流；它们调用 `main` 上的统一构建工作流，不维护补丁副本。
-- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.12.22-v5.9.78`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
+- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.12.22-v5.9.79`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
 - Release 必须包含三份带 profile 后缀的 ZIP 和三份 `.sha256` 文件。SHA-256 sidecar 需要与 ZIP 实际摘要一致。
 - 旧 staging 分支 `windows-tcp-profiles-v5968` 的构建工作流已停用，不用于发布。
+
+## V5.9.79：WireGuard 建连、并发域名解析与短请求丢包恢复
+
+- 三版共用 `patches/files/proxy_wireguard/zz_wg_resolve.go` 和 `zz_wg_dial.go`。A/AAAA 首批结果仍只补等 35/45 毫秒，另一查询可在 3.5 秒总预算内继续，迟到地址可参与当前 TCP 拨号。默认间隔 220 毫秒、最多四路并发，明确失败后立即接替。指定 `tcp4` / `tcp6` 时只拨相应地址。
+- 同一隧道同一域名共享解析。正常缓存 60–180 秒，查询部分超时时 5 秒后可重查。旧地址最多保留 10 分钟供刷新期间使用。缓存拨号持续 1 秒、三路已停滞且将占满最后一个名额、或所有候选失败时，可提前刷新一次，同域名 5 秒内限一次。等待解析时最迟在拨号开始后 1.2 秒解除第四路预留。获胜地址只在现有结果内前移，不覆盖新地址、不延长有效期。
+- 5 秒内同域名、同 IP 和端口刚成功过，且没有待完成解析、剩余时间至少 2 秒时，第二路按上次建连时间加 20 毫秒启动，限制在 220–320 毫秒。模拟 300 毫秒建连时，24 个并发请求从 48 次拨号降至 24 次。若刚成功的地址突然无响应，备用地址最多多等 100 毫秒。
+- 修正换端口时读循环可能错过已排队握手回包的问题。FinalMask 也可在退避结束后原端口唤醒，保留 12/22/35 秒退避。零握手超时时间的 TCP 拨号仍跟随请求取消。
+- 移除持有已关闭 WireGuard 设备的全局注册表。认证后的下行丢包统计和锁归各自的设备所有，关闭时释放；空设备不会触发其他节点重握或取走其统计。删除已经停用的小包重复发送队列和后台任务。
+- 仅 HighThroughput 远端轻量 TCP：协商时间戳及 SACK、有有效 RTT 样本、尾段已完整确认且前方恰缺一段时，等待至少四分之一最小 RTT 且至少 50 毫秒，再由既有定时器补发。保留拥塞响应、超时重传和 V5.9.78 的接收策略。
+- `[WG-DIAL-SLOW]`：建立 TCP 用时至少 2 秒时每隧道最多每 5 秒记录一次。`initialDNS` 为拿到首批结果的等待，`total` 为解析加拨号耗时，`attempts` 为拨号次数，`lateIPs` 为后续新增候选数，`connected` 表示建连结果。该消息不写域名或地址，不统计 TLS 或媒体下载耗时。
+- 回归：在打好补丁的上游根目录执行 `go test -count=1 -run '^TestWGDial|^TestWGBackoff|^TestWARPTCPShortGap|^TestNetTUNClientAndServer$' ./proxy/wireguard ./proxy/tun`。虚拟时钟用例验证指定的故障时序；网站端到端延迟仍受节点和服务端影响。
 
 ## V5.9.78 HighThroughput：WireGuard TCP 乱序重组与接收窗口修复
 

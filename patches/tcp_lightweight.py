@@ -173,7 +173,7 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
             "\trcvHeldBytes uint32\n"
             "\tminRTT time.Duration\n"
             "\tundo warpLossUndo\n"
-            "\ttailAt time.Time\n"
+            "\ttailAt, gapAt time.Time\n"
             "\ttailSeq uint32\n"
             "\ttailProbed bool\n"
             "}",
@@ -204,6 +204,7 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
 			c.undoReorderedLoss(s)
 		}
 """
+            "\t\tc.gapAt = time.Time{}\n"
             "\t\tif s.ack == c.sndNxt || c.tailProbed && int32(s.ack-c.tailSeq) >= 0 {\n"
             "\t\t\tc.tailAt, c.tailProbed = time.Time{}, false\n"
             "\t\t}\n"
@@ -238,6 +239,8 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
             "\t\t}\n"
             "\t}\n"
             "\tvar before warpLossUndo\n"
+            "\tif !c.tailAt.IsZero() && len(c.sacked) != 0 && c.gapAt.IsZero() && c.shortGap(window) {\n"
+            "\t\tc.gapAt = time.Now()\n\t}\n"
             "\tif !c.recovering && c.sndUna != c.sndNxt && lossSignal {",
         ),
         (
@@ -277,12 +280,12 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
             "func (c *tcpConn) retransmit(seq, end uint32) {",
             "func (c *tcpConn) retransmit(seq, end uint32) {\n"
             "\t// Another retransmission (including RTO, PMTU or roaming) makes the ACK ambiguous.\n"
-            "\tc.undo.cwnd = 0\n\tc.tailAt = time.Time{}",
+            "\tc.undo.cwnd = 0\n\tc.tailAt, c.gapAt = time.Time{}, time.Time{}",
         ),
         (
             "\t\tc.sndNxt += uint32(n)",
             """		if warpRemoteBuildProfile == "high-throughput" && c.stack.stamps && c.stamps && c.sack {
-			c.tailAt = time.Time{}
+			c.tailAt, c.gapAt = time.Time{}, time.Time{}
 			if flags&tcpPsh != 0 && c.sndUna != c.sndNxt && !c.recovering && !c.tailProbed && c.retransmits == 0 {
 				c.tailSeq, c.tailAt = c.sndNxt, time.Now()
 			}
@@ -291,7 +294,7 @@ def patch_xray_lightweight_tcp_v581(profile="stable"):
         ),
         (
             "\t\tif due {\n\t\t\tif c.retransmits++;",
-            "\t\tif !due && !c.tailAt.IsZero() {\n\t\t\tc.probeTail()\n\t\t}\n"
+            "\t\tif !due && !c.tailAt.IsZero() {\n\t\t\tc.repairShortGap()\n\t\t\tc.probeTail()\n\t\t}\n"
             "\t\tif due {\n\t\t\tif c.retransmits++;",
         ),
         (
@@ -621,6 +624,33 @@ func (c *tcpConn) undoReorderedLoss(s segment) {
 	c.cwnd, c.ssthresh, c.recovering = u.cwnd, u.ssthresh, false
 }
 
+// A short write spanning two segments cannot generate three duplicate ACKs.
+// Require the entire tail to be SACKed and just one MSS missing at the head.
+func (c *tcpConn) shortGap(window uint32) bool {
+	return warpRemoteBuildProfile == "high-throughput" && c.stack.stamps && c.stamps && c.sack &&
+		c.established && !c.closed && !c.sndFin && !c.recovering && c.retransmits == 0 && !c.tailProbed &&
+		c.minRTT > 0 && c.srtt > 0 && c.retransmitTicks == c.answerTicks() &&
+		c.sndNxt-c.sndUna <= window && c.tailSeq-c.sndUna == uint32(c.mss) &&
+		c.sndNxt-c.tailSeq <= uint32(c.mss) && len(c.sacked) == 1 &&
+		c.sacked[0] == [2]uint32{c.tailSeq, c.sndNxt}
+}
+
+func (c *tcpConn) repairShortGap() {
+	if c.gapAt.IsZero() || c.sending || !c.shortGap(c.sndWnd) ||
+		time.Since(c.gapAt) < max(c.minRTT/4, tcpTick/2) {
+		return
+	}
+	// Ordinary SACK recovery handles congestion, one retransmit and RTO fallback.
+	before := warpLossUndo{cwnd: c.cwnd, ssthresh: c.ssthresh}
+	c.congested()
+	c.lost = c.tailSeq
+	c.resend()
+	if c.resent == c.tailSeq {
+		before.stamp = c.stampSent
+		c.undo = before
+	}
+}
+
 // Probe only the last segment of a multi-segment flight, after the ACKs for
 // its predecessors. Use the existing tick; a due RTO always takes precedence.
 func (c *tcpConn) probeTail() {
@@ -824,7 +854,7 @@ func checkTCPLargeSegment(t *testing.T) {"""
     ])
     write_text_transaction({tcplw_path: code, stack_path: st_code, test_path: test_code})
     install_go_file("proxy_tun/zz_warp_speed_test.go", speed_test_path)
-    for name in ("zz_warp_download.go", "zz_warp_download_test.go", "zz_warp_reassembly.go", "zz_warp_reassembly_test.go"):
+    for name in ("zz_warp_download.go", "zz_warp_download_test.go", "zz_warp_reassembly.go", "zz_warp_reassembly_test.go", "zz_warp_short_test.go"):
         install_go_file(f"proxy_tun/{name}", os.path.join(os.path.dirname(tcplw_path), name))
     print(
         f"  ✔ [WARP/TCPLW-V5.9.68/{profile}] 已升级 {tcplw_path} & {stack_path} "

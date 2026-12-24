@@ -1,0 +1,207 @@
+package wireguard
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"slices"
+	"time"
+
+	"github.com/xtls/xray-core/common/errors"
+)
+
+// The coordinator owns all candidate ordering and deadlines. An unbuffered
+// handoff gives every successful connection exactly one owner, even on cancel.
+func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4, v6 bool) (conn net.Conn, err error) {
+	start := time.Now()
+	a, flight, err := n.resolveHost(ctx, host)
+	dnsWait := time.Since(start)
+	attempts, late := 0, 0
+	defer func() {
+		if elapsed := time.Since(start); elapsed >= 2*time.Second && ctx.Err() != context.Canceled {
+			n.resolver.mu.Lock()
+			log := n.resolver.lastSlow.IsZero() || time.Since(n.resolver.lastSlow) >= 5*time.Second
+			if log {
+				n.resolver.lastSlow = time.Now()
+			}
+			n.resolver.mu.Unlock()
+			if log {
+				errors.LogWarning(ctx, "[WG-DIAL-SLOW] total=", elapsed.Round(time.Millisecond), " initialDNS=", dnsWait.Round(time.Millisecond), " attempts=", attempts, " lateIPs=", late, " connected=", conn != nil)
+			}
+		}
+	}()
+	if err != nil {
+		return nil, &net.OpError{Op: "dial", Err: err}
+	}
+	const maxConc = 4
+	const stagger = 220 * time.Millisecond
+	var targets []netip.Addr
+	add := func(ips []netip.Addr) int {
+		before := len(targets)
+		for _, ip := range ips {
+			if (ip.Is4() && v4 || ip.Is6() && v6) && !slices.Contains(targets, ip) {
+				targets = append(targets, ip)
+			}
+		}
+		// Prefer new answers over untried stale IPs, keeping the attempted prefix
+		// fixed so that an address can never be launched twice.
+		if before > attempts && len(targets) > before {
+			targets = slices.Concat(targets[:attempts], targets[before:], targets[attempts:before])
+		}
+		return len(targets) - before
+	}
+	add(a.ips)
+	canRefresh := !a.retryAfter.IsZero() && !time.Now().Before(a.retryAfter) && flight == nil
+	if len(targets) == 1 && flight == nil && !canRefresh {
+		attempts = 1
+		c, e := n.DialContextTCPAddrPort(ctx, netip.AddrPortFrom(targets[0], port))
+		if ctx.Err() != nil {
+			e = &net.OpError{Op: "dial", Err: ctx.Err()}
+		}
+		if e != nil && c != nil {
+			_ = c.Close()
+			c = nil
+		}
+		return c, e
+	}
+	type result struct {
+		c      net.Conn
+		sample wgDialSample
+		err    error
+	}
+	results := make(chan result)
+	race, cancel := context.WithCancel(ctx)
+	defer cancel()
+	inFlight := 0
+	var next time.Time
+	// Keep a slot briefly available for pending DNS. Do not let a silent
+	// resolver consume the remaining deadline or starve a fourth address.
+	reserveUntil := time.Now().Add(1200 * time.Millisecond)
+	deadline, bounded := ctx.Deadline()
+	if bounded && time.Until(deadline) < 2400*time.Millisecond {
+		reserveUntil = time.Now().Add(time.Until(deadline) / 2)
+	}
+	launch := func() {
+		ip := targets[attempts]
+		waves := (len(targets) - attempts + maxConc - 1) / maxConc
+		limited := len(targets) > 1
+		attempts++
+		inFlight++
+		delay := stagger
+		// On warm bursts a fixed 220 ms timer launches a second SYN on every
+		// healthy 300 ms connection. Only adapt the first head start, for a
+		// recently proven IP with ample caller budget. Failures bypass it.
+		if attempts == 1 && flight == nil && ip == a.winner.ip && port == a.winner.port && time.Since(a.winner.at) < 5*time.Second &&
+			(!bounded || time.Until(deadline) >= 2*time.Second) {
+			delay = max(stagger, min(320*time.Millisecond, a.winner.elapsed+20*time.Millisecond))
+		}
+		next = time.Now().Add(delay)
+		go func() {
+			dialCtx := race
+			if limited {
+				budget := 4 * time.Second
+				if until, ok := race.Deadline(); ok {
+					budget = min(budget, time.Until(until)/time.Duration(waves))
+				}
+				var stop context.CancelFunc
+				dialCtx, stop = context.WithTimeout(race, budget)
+				defer stop()
+			}
+			sent := time.Now()
+			c, e := n.DialContextTCPAddrPort(dialCtx, netip.AddrPortFrom(ip, port))
+			sample := wgDialSample{ip: ip, port: port, elapsed: time.Since(sent), at: time.Now()}
+			select {
+			case results <- result{c, sample, e}:
+			case <-race.Done():
+				if c != nil {
+					_ = c.Close()
+				}
+			}
+		}()
+	}
+	var refresh <-chan time.Time
+	if canRefresh {
+		refresh = time.After(time.Second)
+	}
+	var firstErr error
+	var early <-chan struct{}
+	if flight != nil && len(a.ips) > 0 && !a.expires.IsZero() {
+		early = flight.ready
+	}
+	refreshNow := func() {
+		refresh = nil
+		current, f := n.lookupFlight(ctx, host, true)
+		late += add(current.ips)
+		flight = f
+		if f != nil {
+			early = f.ready
+		}
+	}
+	for {
+		if ctx.Err() != nil {
+			return nil, &net.OpError{Op: "dial", Err: ctx.Err()}
+		}
+		var tick <-chan time.Time
+		if attempts < len(targets) && inFlight < maxConc {
+			delay := time.Until(next)
+			// Three cached IPs have already stalled. Let the shared refresh
+			// compete before the last slot is committed to a fourth old IP.
+			if inFlight == maxConc-1 && refresh != nil && delay <= 0 && time.Now().Before(reserveUntil) {
+				refreshNow()
+				continue
+			}
+			if inFlight == maxConc-1 && flight != nil && late == 0 && !next.IsZero() {
+				delay = max(delay, time.Until(reserveUntil))
+			}
+			if delay <= 0 || inFlight == 0 {
+				launch()
+				continue
+			}
+			tick = time.After(delay)
+		}
+		if inFlight == 0 && flight == nil {
+			if refresh != nil {
+				refreshNow()
+				continue
+			}
+			if firstErr == nil {
+				firstErr = &net.OpError{Op: "dial", Err: errNoSuitableAddress}
+			}
+			return nil, firstErr
+		}
+		var done <-chan struct{}
+		if flight != nil {
+			done = flight.done
+		}
+		select {
+		case <-ctx.Done():
+		case <-tick:
+		case <-refresh:
+			refreshNow()
+		case <-early:
+			early = nil
+			late += add(flight.first)
+		case <-done:
+			late += add(flight.final)
+			if firstErr == nil {
+				firstErr = flight.err
+			}
+			flight = nil
+			early = nil
+		case r := <-results:
+			inFlight--
+			if r.c != nil && r.err == nil && ctx.Err() == nil {
+				cancel()
+				n.resolver.promote(host, r.sample)
+				return r.c, nil
+			}
+			if r.c != nil {
+				_ = r.c.Close()
+			}
+			if firstErr == nil {
+				firstErr = r.err
+			}
+			next = time.Time{}
+		}
+	}
+}
