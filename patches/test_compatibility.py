@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from patch import parse_args, resolve_profile
 from .common import checked_rewrite, pinned_section
 from .compatibility import require, verify_inputs
 from .dns_and_sockopt import _patch_race_dial
@@ -12,6 +13,13 @@ from .routed_vless import patch_routed_vless
 
 
 class PatchGuards(unittest.TestCase):
+    def test_profile_selection(self):
+        self.assertEqual(resolve_profile(" HIGH-THROUGHPUT "), "high-throughput")
+        self.assertEqual(resolve_profile("weak-network"), "weak-network")
+        self.assertEqual(parse_args(["--profile", "stable"]).profile, "stable")
+        with self.assertRaises(SystemExit):
+            resolve_profile("unsupported")
+
     def test_upstream(self):
         verify_inputs()
 

@@ -4,8 +4,12 @@
 Xray-core 模块化定制补丁总入口 (零前端冗余文件，独立 Python/Go 分层架构)
 CI / 本地用法（在 Xray-core 源码根目录执行）：
     python ../patch.py
+    python ../patch.py --profile high-throughput
+
+不传 --profile 时，优先读取 XRAY_BUILD_PROFILE，未设置则使用 stable。
 """
 
+import argparse
 import os
 import sys
 
@@ -34,13 +38,38 @@ from patches.vpngate import apply_vpngate_patches
 from patches.warp_suite import patch_warp_suite
 
 
-def main():
-    profile = os.environ.get("XRAY_BUILD_PROFILE", "stable").strip().lower()
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Apply the modular Xray-core patches to the current source tree."
+    )
+    parser.add_argument(
+        "--profile",
+        choices=BUILD_PROFILES,
+        metavar="PROFILE",
+        help=(
+            "Windows build profile. Overrides XRAY_BUILD_PROFILE; "
+            "defaults to stable when neither is provided."
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def resolve_profile(value=None):
+    """Resolve and validate the build profile used by both CI and local runs."""
+    raw = os.environ.get("XRAY_BUILD_PROFILE", "stable") if value is None else value
+    profile = raw.strip().lower()
     if profile not in BUILD_PROFILES:
+        source = "XRAY_BUILD_PROFILE" if value is None else "--profile"
         raise SystemExit(
-            f"Unsupported XRAY_BUILD_PROFILE={profile!r}; choose one of: "
+            f"Unsupported {source}={raw!r}; choose one of: "
             + ", ".join(BUILD_PROFILES)
         )
+    return profile
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    profile = resolve_profile(args.profile)
 
     print(f">>> [Patch {PATCH_VERSION}/{profile}] 开始应用 Windows 核心补丁...")
     verify_inputs()
