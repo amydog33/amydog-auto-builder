@@ -90,6 +90,89 @@ def apply_core_tls_and_transport_patches():
     write_text_transaction({tls_cfg_path: tls_cfg_updated, warp_path: warp_updated, path: updated})
     print("  ✔ [TLS Unpinned] 已放行无固定证书/无 verifyPeerCertByName/无 ECH 的出站 TLS 节点 (保留固定证书/ECH/DNS/MITM 校验)")
 
+    # =========================================================================
+    # 3. 解除公网无 TLS VLESS 限制 (幂等保护 + 排除测试与注释)
+    # =========================================================================
+    patched_vless = False
+    already_patched_vless = False
+    for root, _, files in sorted(os.walk("infra/conf")):
+        for fname in sorted(files):
+            if not fname.endswith(".go") or fname.endswith("_test.go"):
+                continue
+            fpath = os.path.join(root, fname)
+            with open(fpath, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+
+            if any("[ALLOW-PLAIN-VLESS]" in l for l in lines):
+                already_patched_vless = True
+                continue
+
+            file_changed = False
+            i = 0
+            while i < len(lines):
+                stripped = lines[i].lstrip()
+                if (
+                    stripped.startswith(("//", "/*", "*"))
+                    or "vless without tls" not in lines[i].lower()
+                ):
+                    i += 1
+                    continue
+
+                # 向上定位最近的 return 语句，不跨越代码块边界
+                start = i
+                found_return = bool(re.match(r"^\s*return\b", lines[start]))
+                while not found_return and start > max(0, i - 5):
+                    prev = lines[start - 1].strip()
+                    if prev.endswith("{") or prev == "}":
+                        break
+                    start -= 1
+                    if re.match(r"^\s*return\b", lines[start]):
+                        found_return = True
+
+                if not found_return:
+                    i += 1
+                    continue
+
+                # 剥离字符串字面量和行尾注释后再配平圆括号，避免误删后续代码
+                paren_depth = 0
+                end = start
+                limit = min(len(lines) - 1, start + 10)
+                while end <= limit:
+                    clean = re.sub(r'"(?:\\.|[^"\\])*"', '""', lines[end]).split("//", 1)[0]
+                    if end == start and "(" not in clean:
+                        break
+                    paren_depth += clean.count("(") - clean.count(")")
+                    if paren_depth <= 0:
+                        break
+                    end += 1
+
+                if paren_depth != 0:
+                    i += 1
+                    continue
+
+                indent = lines[start][: len(lines[start]) - len(lines[start].lstrip())]
+                matched_snippet = "".join(lines[start : end + 1]).strip()
+                print(
+                    f"  ✔ [VLESS Conf] 在 {fpath}:{start + 1} 命中限制代码:\n"
+                    f"    {matched_snippet}"
+                )
+
+                lines[start : end + 1] = [
+                    f"{indent}// [ALLOW-PLAIN-VLESS] 已解除公网无 TLS VLESS 限制\n"
+                ]
+                file_changed = True
+                patched_vless = True
+                i = start + 1
+
+            if file_changed:
+                with open(fpath, "w", encoding="utf-8", newline="\n") as f:
+                    f.writelines(lines)
+
+    if not patched_vless and not already_patched_vless:
+        raise RuntimeError("❌ 未能在 infra/conf 中找到 vless without TLS 限制代码！")
+    elif already_patched_vless and not patched_vless:
+        print("  ✔ [VLESS Conf] 已解除公网无 TLS VLESS 限制 (幂等跳过)")
+
     # 4. gRPC BDP 4MB/16MB 窗口扩张
     # =========================================================================
     grpc_dial_file = "transport/internet/grpc/dial.go"

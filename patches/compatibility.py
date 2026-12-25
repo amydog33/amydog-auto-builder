@@ -164,10 +164,10 @@ def verify_outputs(profile, label):
             "!bytes.Equal(leaf.RawSubjectPublicKeyInfo, config.Warp.PublicKey)")
     require("transport/internet/tls/tls.go", ("c = WrapRecordFragment(c)", 2))
     require("infra/conf/xray.go", "if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {\n\t\treturn nil, err",
-            "if requiresTransportSecurity(&vlessCfg.Address) {\n\t\t\tif err := plainVLESSError(vlessCfg); err != nil {\n\t\t\t\treturn err\n\t\t\t}",
+            "if requiresTransportSecurity(&vlessCfg.Address) {\n\t\t\tif err := plainVLESSError(vlessCfg); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\t// [ALLOW-PLAIN-VLESS]",
             'if tag := rule.GetTag(); tag != "" {\n\t\t\t\troutedTags[tag] = true',
             "if err == errPublicPlainVLESS && i > 0 && routedTags[rawOutboundConfig.Tag] {\n\t\t\toc = blockedVLESSOutbound(rawOutboundConfig.Tag)",
-            ("[ALLOW-PLAIN-VLESS]", 0))
+            "[ALLOW-PLAIN-VLESS]", "plainVLESSError(vlessCfg)")
     require("infra/conf/zz_routed_vless.go", "vless without TLS or other encryption is prohibited", "[VLESS-BLOCKED]",
             "[VLESS-PLAIN]", ("if c.Port == 80 {", 0),
             "invalid VLESS server address or port", "return nil",

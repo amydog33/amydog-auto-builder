@@ -87,3 +87,29 @@ class PatchGuards(unittest.TestCase):
             require(path, "if err := plainVLESSError(vlessCfg); err != nil {",
                     "err == errPublicPlainVLESS && i > 0 && routedTags[rawOutboundConfig.Tag]")
             require(path.with_name("zz_routed_vless.go"), "[VLESS-PLAIN]", ("if c.Port == 80 {", 0), "return nil", "freedom.RuleAction_Block")
+
+    def test_routed_vless_preserves_plain_override_marker(self):
+        path = Path("infra/conf/xray.go")
+        upstream = path.read_text(encoding="utf-8")
+        old = 'return errors.New("vless without TLS or other encryption is prohibited unless the server address is a private IP or domain")'
+        marker = "// [ALLOW-PLAIN-VLESS] 已解除公网无 TLS VLESS 限制"
+        self.assertEqual(upstream.count(old), 1)
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            path.parent.mkdir(parents=True)
+            marked = upstream.replace(old, marker)
+            for bad in (upstream + marker, marked + marker, marked.replace("&vlessCfg.Address", "&other.Address")):
+                path.write_text(bad, encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    patch_routed_vless()
+                self.assertEqual(path.read_text(encoding="utf-8"), bad)
+            path.write_text(upstream, encoding="utf-8")
+            patch_routed_vless()
+            reference = path.read_text(encoding="utf-8")
+            path.write_text(marked, encoding="utf-8")
+            patch_routed_vless()
+            result = path.read_text(encoding="utf-8")
+            self.assertEqual(result.replace("\n\t\t\t" + marker, ""), reference)
+            self.assertEqual(result.count(marker), 1)
+            self.assertEqual(result.count("if err := plainVLESSError(vlessCfg); err != nil {"), 1)
+            patch_routed_vless()
+            self.assertEqual(path.read_text(encoding="utf-8"), result)

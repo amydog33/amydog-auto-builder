@@ -9,7 +9,7 @@ CI / 本地用法（在 Xray-core 源码根目录执行）：
 import os
 import sys
 
-PATCH_VERSION = "V5.9.79"
+PATCH_VERSION = "V5.9.80"
 BUILD_PROFILES = ("stable", "high-throughput", "weak-network")
 PROFILE_LABELS = {
     "stable": "Windows-Stable",

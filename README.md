@@ -2,12 +2,17 @@
 
 ## Windows profile build and release
 
-- 固定上游：XTLS/Xray-core `v26.12.22`；当前补丁版本：`V5.9.79`；目标平台：Windows amd64。
+- 固定上游：XTLS/Xray-core `v26.12.22`；当前补丁版本：`V5.9.80`；目标平台：Windows amd64。
 - `main` 是公共补丁源码、测试和构建逻辑的唯一维护位置。构建使用 [v26.12.22 对应的上游提交](https://github.com/XTLS/Xray-core/commit/cb0b20ee851d7fd68a903756b0c6ae3cd6486349)，校验三份产物的上游提交、`main` 提交和补丁指纹。
 - `windows-stable-v5968`、`windows-high-throughput-v5968`、`windows-weak-network-v5968` 只保留 profile 对应的触发工作流；它们调用 `main` 上的统一构建工作流，不维护补丁副本。
-- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.12.22-v5.9.79`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
+- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.12.22-v5.9.80`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
 - Release 必须包含三份带 profile 后缀的 ZIP 和三份 `.sha256` 文件。SHA-256 sidecar 需要与 ZIP 实际摘要一致。
 - 旧 staging 分支 `windows-tcp-profiles-v5968` 的构建工作流已停用，不用于发布。
+
+## V5.9.80：合并明文 VLESS 补丁，修复重复注入
+
+- 纳入 `patches/core_tls.py` 的明文 VLESS 处理。路由补丁识别并保留 `[ALLOW-PLAIN-VLESS]` 标记，继续执行 V5.9.79 的地址和端口校验。重复运行补丁不会重复插入校验。三个版本沿用 V5.9.79 的网络参数。
+- **安全提示**：明文 VLESS 不提供链路加密。已有的出站 TLS 逻辑在未设置证书固定、`verifyPeerCertByName`、ECH 或自定义证书时可能跳过服务端证书验证。请优先使用加密传输并显式配置证书校验。
 
 ## V5.9.79：WireGuard 建连、并发域名解析与短请求丢包恢复
 
