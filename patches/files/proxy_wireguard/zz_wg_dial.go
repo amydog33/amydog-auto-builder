@@ -51,6 +51,28 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 		return len(targets) - before
 	}
 	add(a.ips)
+	var early <-chan struct{}
+	winner := a.winner
+	if flight != nil {
+		// A previous caller may already have connected while the second
+		// family is still resolving. A refresh can also have a usable first
+		// answer before this dial starts. Snapshot it before the first SYN.
+		select {
+		case <-flight.ready:
+			n.resolver.mu.Lock()
+			winner = flight.winner
+			n.resolver.mu.Unlock()
+			if !a.expires.IsZero() {
+				late += add(flight.first)
+			}
+			if winner.port == port && time.Since(winner.at) < 5*time.Second {
+				targets = wgPrefer(targets, winner.ip)
+			}
+		default:
+			early = flight.ready
+			winner = wgDialSample{}
+		}
+	}
 	canRefresh := !a.retryAfter.IsZero() && !time.Now().Before(a.retryAfter) && flight == nil
 	if len(targets) == 1 && flight == nil && !canRefresh {
 		attempts = 1
@@ -91,9 +113,9 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 		// On warm bursts a fixed 220 ms timer launches a second SYN on every
 		// healthy 300 ms connection. Only adapt the first head start, for a
 		// recently proven IP with ample caller budget. Failures bypass it.
-		if attempts == 1 && flight == nil && ip == a.winner.ip && port == a.winner.port && time.Since(a.winner.at) < 5*time.Second &&
+		if attempts == 1 && ip == winner.ip && port == winner.port && time.Since(winner.at) < 5*time.Second &&
 			(!bounded || time.Until(deadline) >= 2*time.Second) {
-			delay = max(stagger, min(320*time.Millisecond, a.winner.elapsed+20*time.Millisecond))
+			delay = max(stagger, min(320*time.Millisecond, winner.elapsed+20*time.Millisecond))
 		}
 		next = time.Now().Add(delay)
 		go func() {
@@ -124,10 +146,6 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 		refresh = time.After(time.Second)
 	}
 	var firstErr error
-	var early <-chan struct{}
-	if flight != nil && len(a.ips) > 0 && !a.expires.IsZero() {
-		early = flight.ready
-	}
 	refreshNow := func() {
 		refresh = nil
 		current, f := n.lookupFlight(ctx, host, true)
@@ -150,8 +168,16 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 				refreshNow()
 				continue
 			}
-			if inFlight == maxConc-1 && flight != nil && late == 0 && !next.IsZero() {
-				delay = max(delay, time.Until(reserveUntil))
+			if inFlight == maxConc-1 && flight != nil && !next.IsZero() {
+				// New addresses from the first refresh reply can all be from
+				// the stalled family. Leave room for the other reply for at
+				// most one extra stagger. Never delay a usable alternate family.
+				if late == 0 {
+					delay = max(delay, time.Until(reserveUntil))
+				} else if v4 && v6 && n.hasV4 && n.hasV6 && attempts == inFlight &&
+					(!bounded || time.Until(deadline) >= 2*time.Second) && wgSameFamily(targets[:attempts+1]) {
+					delay = max(delay, min(time.Until(reserveUntil), time.Until(next.Add(stagger))))
+				}
 			}
 			if delay <= 0 || inFlight == 0 {
 				launch()
@@ -204,4 +230,13 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 			next = time.Time{}
 		}
 	}
+}
+
+func wgSameFamily(ips []netip.Addr) bool {
+	for _, ip := range ips[1:] {
+		if ip.Is4() != ips[0].Is4() {
+			return false
+		}
+	}
+	return true
 }

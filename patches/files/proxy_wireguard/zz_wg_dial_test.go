@@ -571,6 +571,213 @@ func TestWGDialWarmBurst(t *testing.T) {
 	})
 }
 
+// A second wave can arrive while the other DNS family is still outstanding.
+// The working address must be usable without waiting for the final cache write.
+func TestWGDialPendingBurst(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cold", true: "refresh"}[stale], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var queries, extra, good atomic.Int32
+				n := wgTestNetwork(func(q dnsmessage.Type) (time.Duration, []string) {
+					queries.Add(1)
+					if q == dnsmessage.TypeA {
+						return 10 * time.Millisecond, []string{"192.0.2.1", "192.0.2.2"}
+					}
+					return 1500 * time.Millisecond, []string{"2001:db8::1"}
+				})
+				if stale {
+					n.resolver.cache = map[string]wgAnswer{"feed.example": {
+						ips: []netip.Addr{netip.MustParseAddr("192.0.2.99")}, expires: time.Now().Add(time.Minute),
+					}}
+				}
+				n.DialContextTCPAddrPort = func(ctx context.Context, a netip.AddrPort) (net.Conn, error) {
+					if a.Addr().String() != "192.0.2.2" {
+						extra.Add(1)
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					good.Add(1)
+					select {
+					case <-time.After(300 * time.Millisecond):
+						return wgTestConn(), nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				wgTestDial(t, n, "tcp", 750*time.Millisecond)
+				synctest.Wait()
+				extra.Store(0)
+				start := time.Now()
+				var group sync.WaitGroup
+				for range 24 {
+					group.Go(func() { wgTestDial(t, n, "tcp", time.Second) })
+				}
+				group.Wait()
+				synctest.Wait()
+				elapsed := time.Since(start)
+				t.Logf("burst elapsed=%v extra=%d good=%d", elapsed, extra.Load(), good.Load()-1)
+				if elapsed != 300*time.Millisecond || extra.Load() != 0 || good.Load() != 25 {
+					t.Error("pending lookup did not reuse the working IP")
+				}
+				time.Sleep(2 * time.Second)
+				ips, err := n.LookupHost("feed.example")
+				// A, AAAA and the single 450 ms hedge for the slow AAAA.
+				if err != nil || queries.Load() != 3 || len(ips) != 3 || ips[0] != "192.0.2.2" || ips[1] != "2001:db8::1" || ips[2] != "192.0.2.1" {
+					t.Fatalf("final addresses=%v err=%v queries=%d", ips, err, queries.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestWGDialPromotedFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := wgTestNetwork(func(q dnsmessage.Type) (time.Duration, []string) {
+			if q == dnsmessage.TypeA {
+				return time.Millisecond, []string{"192.0.2.1", "192.0.2.2"}
+			}
+			return time.Millisecond, []string{"2001:db8::1"}
+		})
+		if _, err := n.LookupHost("feed.example"); err != nil {
+			t.Fatal(err)
+		}
+		original := n.resolver.cache["feed.example"]
+		n.resolver.promote("feed.example", wgDialSample{ip: original.ips[2], at: time.Now(), port: 443})
+		if original.ips[0].String() != "192.0.2.1" || original.ips[1].Is4() {
+			t.Fatal("mutated a published answer")
+		}
+		n.DialContextTCPAddrPort = func(ctx context.Context, a netip.AddrPort) (net.Conn, error) {
+			if a.Addr().Is6() {
+				time.Sleep(240 * time.Millisecond)
+				return wgTestConn(), nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		wgTestDial(t, n, "tcp", 460*time.Millisecond)
+	})
+}
+
+func TestWGDialPartialWinner(t *testing.T) {
+	for _, mode := range []string{"other-port", "tcp4", "tcp6", "failed", "removed"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := wgTestNetwork(func(q dnsmessage.Type) (time.Duration, []string) {
+					if q == dnsmessage.TypeAAAA {
+						return time.Millisecond, []string{"2001:db8::1", "2001:db8::2"}
+					}
+					return 400 * time.Millisecond, []string{"192.0.2.1"}
+				})
+				const host = "feed.example"
+				if _, err := n.LookupHost(host); err != nil {
+					t.Fatal(err)
+				}
+				defer time.Sleep(time.Second) // let the shared lookup finish inside synctest
+				ip := netip.MustParseAddr("2001:db8::2")
+				if mode == "removed" {
+					ip = netip.MustParseAddr("2001:db8::99")
+				}
+				n.resolver.promote(host, wgDialSample{ip: ip, port: 443, at: time.Now()})
+				network, address, want := "tcp", wgTestHost, "2001:db8::1"
+				switch mode {
+				case "other-port":
+					address = host + ":80"
+				case "tcp4":
+					network, want = mode, "192.0.2.1"
+				case "tcp6":
+					network, want = mode, ip.String()
+				}
+				var calls atomic.Int32
+				n.DialContextTCPAddrPort = func(ctx context.Context, a netip.AddrPort) (net.Conn, error) {
+					if calls.Add(1) == 1 && mode == "failed" && a.Addr() == ip {
+						return nil, io.ErrClosedPipe
+					}
+					if a.Addr().String() != want {
+						t.Errorf("unexpected target %v", a)
+					}
+					return wgTestConn(), nil
+				}
+				start := time.Now()
+				c, err := n.DialContext(t.Context(), network, address)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.Close()
+				if mode == "failed" && (time.Since(start) != 0 || calls.Load() != 2) || mode != "failed" && calls.Load() != 1 {
+					t.Fatalf("calls=%d elapsed=%v", calls.Load(), time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+func TestWGDialLateRefresh(t *testing.T) {
+	for _, mode := range []string{"late6", "late4", "silent", "tcp4", "short"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				defer time.Sleep(3 * time.Second)
+				old, next := "192.0.2.99", []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"}
+				good, first := "2001:db8::1", dnsmessage.TypeA
+				if mode == "late4" {
+					old, next = "2001:db8::99", []string{"2001:db8::1", "2001:db8::2", "2001:db8::3"}
+					good, first = "192.0.2.1", dnsmessage.TypeAAAA
+				}
+				network, limit := "tcp", 1100*time.Millisecond
+				silent := mode == "silent" || mode == "tcp4" || mode == "short"
+				if silent {
+					good, limit = next[2], 1120*time.Millisecond
+					if mode == "tcp4" {
+						network, limit = mode, 900*time.Millisecond
+					}
+				}
+				n := wgTestNetwork(func(q dnsmessage.Type) (time.Duration, []string) {
+					if q == first {
+						return 10 * time.Millisecond, next
+					}
+					if silent {
+						return time.Minute, nil
+					}
+					return 850 * time.Millisecond, []string{good}
+				})
+				n.resolver.cache = map[string]wgAnswer{"feed.example": {
+					ips: []netip.Addr{netip.MustParseAddr(old)}, expires: time.Now().Add(time.Minute),
+				}}
+				// Keep the asynchronous process logger outside the virtual clock.
+				n.resolver.lastSlow = time.Now()
+				var active, calls atomic.Int32
+				n.DialContextTCPAddrPort = func(ctx context.Context, a netip.AddrPort) (net.Conn, error) {
+					calls.Add(1)
+					if active.Add(1) > 4 {
+						t.Error("exceeded concurrency cap")
+					}
+					defer active.Add(-1)
+					if a.Addr().String() == good {
+						time.Sleep(240 * time.Millisecond)
+						return wgTestConn(), nil
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				if mode == "short" {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					defer cancel()
+					c, err := n.DialContext(ctx, network, wgTestHost)
+					if err != nil {
+						t.Fatal(err)
+					}
+					c.Close()
+				} else {
+					wgTestDial(t, n, network, limit)
+				}
+				synctest.Wait()
+				if calls.Load() != 4 || active.Load() != 0 {
+					t.Fatalf("attempts=%d active=%d", calls.Load(), active.Load())
+				}
+			})
+		})
+	}
+}
+
 func TestWGDialDNSDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var count atomic.Int32

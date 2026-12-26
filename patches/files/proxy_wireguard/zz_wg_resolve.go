@@ -278,7 +278,19 @@ func (r *wgResolver) promote(host string, sample wgDialSample) {
 func wgPrefer(ips []netip.Addr, ip netip.Addr) []netip.Addr {
 	if i := slices.Index(ips, ip); i > 0 {
 		ips = slices.Clone(ips)
-		copy(ips[1:i+1], ips[:i])
+		// Moving a later address of the leading family to the front must
+		// not push the other family behind two or more consecutive SYNs.
+		// Keep its slots when possible, rotating only same-family peers.
+		if ips[0].Is4() == ip.Is4() {
+			for j := i - 1; j >= 0; j-- {
+				if ips[j].Is4() == ip.Is4() {
+					ips[i] = ips[j]
+					i = j
+				}
+			}
+		} else {
+			copy(ips[1:i+1], ips[:i])
+		}
 		ips[0] = ip
 	}
 	return ips
