@@ -10,11 +10,12 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 )
 
-// Fields are immutable after publication under wgResolver.mu. Only the
-// elected dial can close ready, and only after a successful handoff.
+// The first stalled caller sets target and ready under wgResolver.mu.
+// Only that caller can close ready, and only after a successful handoff.
 type wgFallbackTrial struct {
 	target netip.AddrPort
 	ready  chan struct{}
+	winner netip.Addr // published by closing ready
 }
 
 // The coordinator owns all candidate ordering and deadlines. An unbuffered
@@ -94,14 +95,18 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 		return c, e
 	}
 	type result struct {
-		c      net.Conn
-		sample wgDialSample
-		err    error
+		fallback bool
+		c        net.Conn
+		sample   wgDialSample
+		err      error
 	}
 	results := make(chan result)
 	race, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// A shared permit must never consume a regular slot. In particular,
+	// the sixth IP can start as soon as any ordinary attempt fails.
 	inFlight := 0
+	fallbackActive := false
 	var next time.Time
 	// Keep a slot briefly available for pending DNS. Do not let a silent
 	// resolver consume the remaining deadline or starve a fourth address.
@@ -115,16 +120,37 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 	// old address may still be the only reachable one after a lost SYN.
 	stale := flight != nil && len(a.ips) == 1 && !a.expires.IsZero() && !time.Now().Before(a.freshUntil) && v4 && v6 && n.hasV4 && n.hasV6
 	var rescue <-chan time.Time
-	var pending *wgLookup
+	var pending *wgFallbackTrial
+	// Only use a complete dual-stack answer while it is too recent for
+	// another refresh. A partial answer can opt in once DNS finishes.
+	eligible := func() bool {
+		return v4 && v6 && len(targets) > maxConc && (!bounded || time.Until(deadline) >= 2*time.Second)
+	}
+	if flight == nil && !canRefresh && a.trial != nil && eligible() {
+		pending = a.trial
+	}
 	var proven <-chan struct{}
 	var permit, shared chan struct{}
-	var leader *wgFallbackTrial
+	var leader, follower *wgFallbackTrial
+	var confirmedIndex int
+	var solo netip.Addr
 	launch := func(slot chan struct{}) {
 		ip := targets[attempts]
-		waves := (len(targets) - attempts + maxConc - 1) / maxConc
 		limited := len(targets) > 1
+		if !limited {
+			solo = ip
+		}
+		// A single-IP dial has no per-attempt timeout. If it is still live
+		// when filling the last four positions, only three slots can turn over.
+		remaining := len(targets) - attempts
+		waves := (remaining + maxConc - 1) / maxConc
+		reserveTail := slot == nil && solo.IsValid() && attempts >= maxConc && remaining == maxConc
 		attempts++
-		inFlight++
+		if slot == nil {
+			inFlight++
+		} else {
+			fallbackActive = true
+		}
 		delay := stagger
 		// On warm bursts a fixed 220 ms timer launches a second SYN on every
 		// healthy 300 ms connection. Only adapt the first head start, for a
@@ -142,6 +168,11 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 			if limited {
 				budget := 4 * time.Second
 				if until, ok := race.Deadline(); ok {
+					// Preserve all earlier budgets. Only split a final wave that
+					// would otherwise occupy every slot until the caller expires.
+					if reserveTail && time.Until(until) <= budget {
+						waves++
+					}
 					budget = min(budget, time.Until(until)/time.Duration(waves))
 				}
 				var stop context.CancelFunc
@@ -152,7 +183,7 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 			c, e := n.DialContextTCPAddrPort(dialCtx, netip.AddrPortFrom(ip, port))
 			sample := wgDialSample{ip: ip, port: port, elapsed: time.Since(sent), at: time.Now()}
 			select {
-			case results <- result{c, sample, e}:
+			case results <- result{fallback: slot != nil, c: c, sample: sample, err: e}:
 			case <-race.Done():
 				if c != nil {
 					_ = c.Close()
@@ -204,7 +235,7 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 			}
 			tick = time.After(delay)
 		}
-		if inFlight == 0 && flight == nil {
+		if inFlight == 0 && !fallbackActive && flight == nil {
 			if refresh != nil {
 				refreshNow()
 				continue
@@ -213,6 +244,11 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 				firstErr = &net.OpError{Op: "dial", Err: errNoSuitableAddress}
 			}
 			return nil, firstErr
+		}
+		// Arm only after the fourth SYN. A slow DNS reply must neither
+		// consume the timer before that point nor bypass the usual stagger.
+		if pending != nil && rescue == nil && attempts == maxConc && inFlight == maxConc {
+			rescue = time.After(max(time.Until(start.Add(1200*time.Millisecond)), time.Until(next)))
 		}
 		var done <-chan struct{}
 		if flight != nil {
@@ -229,22 +265,35 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 					n.resolver.fallbackSlots = make(chan struct{}, 8)
 				}
 				shared = n.resolver.fallbackSlots
-				if pending.trial == nil {
-					leader = &wgFallbackTrial{target: target, ready: make(chan struct{})}
-					pending.trial = leader
+				if pending.ready == nil {
+					pending.target = target
+					pending.ready = make(chan struct{})
+					leader = pending
 					permit = shared
-				} else if pending.trial.target == target {
-					proven = pending.trial.ready
+				} else if pending.target == target {
+					follower = pending
+					proven = pending.ready
 				}
 				n.resolver.mu.Unlock()
 			}
+			pending = nil
 		case <-proven:
 			proven = nil
-			permit = shared
+			confirmedIndex = slices.Index(targets[attempts:], follower.winner)
+			if confirmedIndex >= 0 {
+				permit = shared
+			}
 		case permit <- struct{}{}:
 			if ctx.Err() != nil {
 				<-permit
 			} else {
+				// Do not move the original candidate until the permit is ours.
+				// If a regular slot frees first, it keeps the original queue.
+				if confirmedIndex > 0 {
+					rest := targets[attempts:]
+					copy(rest[1:confirmedIndex+1], rest[:confirmedIndex])
+					rest[0] = follower.winner
+				}
 				launch(permit)
 			}
 			permit = nil
@@ -256,14 +305,11 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 			late += add(flight.first)
 		case <-done:
 			late += add(flight.final)
-			// Only a completed dual-stack refresh that displaced the lone stale
-			// IP can trigger a fifth attempt. Bound the wait independently of DNS
-			// latency and preserve ordinary pacing and short caller deadlines.
-			if stale && len(targets) == maxConc+1 && len(flight.final) == maxConc &&
-				!slices.Contains(flight.final, a.ips[0]) && !wgSameFamily(flight.final) &&
-				(!bounded || time.Until(deadline) >= 2*time.Second) {
-				pending = flight
-				rescue = time.After(time.Until(start.Add(1200 * time.Millisecond)))
+			// A cold lookup has no cached expiry. For stale refreshes,
+			// require that the complete answer displaced the lone old IP.
+			if flight.trial != nil && eligible() && (a.expires.IsZero() ||
+				stale && !slices.Contains(flight.final, a.ips[0])) {
+				pending = flight.trial
 			}
 			if firstErr == nil {
 				firstErr = flight.err
@@ -275,11 +321,19 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 			// unbuffered results channel still owns cancellation and cleanup.
 			permit = nil
 			proven = nil
-			inFlight--
+			if r.fallback {
+				fallbackActive = false
+			} else {
+				inFlight--
+				if r.sample.ip == solo {
+					solo = netip.Addr{}
+				}
+			}
 			if r.c != nil && r.err == nil && ctx.Err() == nil {
 				cancel()
 				n.resolver.promote(host, r.sample)
-				if leader != nil && leader.target.Addr() == r.sample.ip {
+				if leader != nil && (r.fallback || leader.target.Addr() == r.sample.ip) {
+					leader.winner = r.sample.ip
 					close(leader.ready)
 				}
 				return r.c, nil
@@ -289,6 +343,14 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 			}
 			if firstErr == nil {
 				firstErr = r.err
+			}
+			// One immediate rejection may advance the elected trial by one
+			// address. Never multiply silent timeouts or wake other callers
+			// without a successful connection to their exact IP and port.
+			if r.fallback && leader != nil && r.err != nil && r.sample.elapsed < stagger &&
+				attempts == maxConc+1 && attempts < len(targets) && inFlight == maxConc &&
+				ctx.Err() == nil && (!bounded || time.Until(deadline) >= 2*time.Second) {
+				permit = shared
 			}
 			next = time.Time{}
 		}

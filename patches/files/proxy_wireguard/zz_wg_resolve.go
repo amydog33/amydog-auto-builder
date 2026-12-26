@@ -24,6 +24,8 @@ type wgResolver struct {
 }
 
 type wgAnswer struct {
+	// The lookup and its cached answer must elect the same trial.
+	trial                           *wgFallbackTrial
 	ips                             []netip.Addr
 	freshUntil, expires, retryAfter time.Time
 	winner                          wgDialSample
@@ -39,7 +41,7 @@ type wgDialSample struct {
 type wgLookup struct {
 	// One trial per shared refresh. Further callers wait for proof that the
 	// queued address works before adding load to a congested tunnel.
-	trial        *wgFallbackTrial // guarded by wgResolver.mu
+	trial        *wgFallbackTrial // published with final by closing done
 	ready, done  chan struct{}
 	first, final []netip.Addr
 	err          error
@@ -176,7 +178,13 @@ func (n *Net) resolve(ctx context.Context, host string, f *wgLookup) {
 		if f.winner.ip.IsValid() {
 			f.final = wgPrefer(f.final, f.winner.ip)
 		}
-		r.cache[host] = wgAnswer{ips: f.final, freshUntil: now.Add(fresh), expires: now.Add(10 * time.Minute), retryAfter: now.Add(5 * time.Second), winner: f.winner}
+		// Share one trial across early DNS waiters, callers receiving both
+		// families at once and the first burst of cache hits. Do not retain
+		// the lookup, its partial answers or its notification channels.
+		if len(f.final) >= 4 && len(v4) != 0 && len(v6) != 0 {
+			f.trial = &wgFallbackTrial{}
+		}
+		r.cache[host] = wgAnswer{ips: f.final, trial: f.trial, freshUntil: now.Add(fresh), expires: now.Add(10 * time.Minute), retryAfter: now.Add(5 * time.Second), winner: f.winner}
 	} else {
 		if err == nil {
 			err = &net.DNSError{Err: errNoSuchHost.Error(), Name: host, IsNotFound: true}
@@ -208,6 +216,7 @@ func (n *Net) lookupFlight(ctx context.Context, host string, refresh bool) (wgAn
 		return a, nil
 	}
 	if len(a.ips) > 0 {
+		a.trial = nil // A failed refresh must not revive a previous trial.
 		a.retryAfter = now.Add(5 * time.Second)
 		r.cache[host] = a
 	}
@@ -239,7 +248,7 @@ func (n *Net) resolveHost(ctx context.Context, host string) (wgAnswer, *wgLookup
 			case <-f.ready:
 				select {
 				case <-f.done:
-					return wgAnswer{ips: f.final}, nil, f.err
+					return wgAnswer{ips: f.final, trial: f.trial}, nil, f.err
 				default:
 					return wgAnswer{ips: f.first}, f, nil
 				}

@@ -893,3 +893,210 @@ func TestWGDialSharedFallback(t *testing.T) {
 		})
 	}
 }
+
+// The first four IPs stall. Cold callers and a second wave of cache hits
+// must elect only one trial, even if the first probe fails immediately.
+func TestWGDialExtendedFallback(t *testing.T) {
+	for _, mode := range []string{"cold", "cache", "late", "reject", "silent", "cancel", "short", "other-port", "full"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls, probes, active, success atomic.Int32
+				n := wgTestNetwork(func(q dnsmessage.Type) (time.Duration, []string) {
+					if q == dnsmessage.TypeA {
+						return 10 * time.Millisecond, []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.3"}
+					}
+					if mode == "late" {
+						return 900 * time.Millisecond, []string{"2001:db8::1", "2001:db8::2", "2001:db8::3"}
+					}
+					return 20 * time.Millisecond, []string{"2001:db8::1", "2001:db8::2", "2001:db8::3"}
+				})
+				n.resolver.lastSlow = time.Now().Add(time.Minute)
+				if mode == "cache" {
+					if _, err := n.LookupHost("feed.example"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "full" {
+					n.resolver.fallbackSlots = make(chan struct{}, 8)
+					for range 8 {
+						n.resolver.fallbackSlots <- struct{}{}
+					}
+				}
+				start := time.Now()
+				n.DialContextTCPAddrPort = func(ctx context.Context, a netip.AddrPort) (net.Conn, error) {
+					calls.Add(1)
+					if active.Add(1) > 104 {
+						t.Error("exceeded tunnel allowance")
+					}
+					defer active.Add(-1)
+					fifth := "192.0.2.3"
+					if mode == "late" {
+						fifth = "2001:db8::2"
+					}
+					addr := a.Addr().String()
+					if addr == fifth {
+						probes.Add(1)
+						if mode == "reject" {
+							return nil, io.ErrUnexpectedEOF
+						}
+					}
+					if a.Port() != 443 && addr == fifth && time.Since(start) < 4*time.Second {
+						t.Error("shared proof across ports")
+					}
+					if mode == "reject" {
+						fifth = "2001:db8::3"
+					}
+					if addr == fifth && mode != "silent" {
+						select {
+						case <-time.After(240 * time.Millisecond):
+							return wgTestConn(), nil
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				budget := 12 * time.Second
+				if mode == "short" {
+					budget = 1500 * time.Millisecond
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), budget)
+				defer cancel()
+				var group sync.WaitGroup
+				for i := range 24 {
+					group.Go(func() {
+						host := wgTestHost
+						if i >= 12 && mode != "late" {
+							time.Sleep(100 * time.Millisecond)
+							if mode == "other-port" {
+								host = "feed.example:8443"
+							}
+						}
+						c, err := n.DialContext(ctx, "tcp", host)
+						if c != nil {
+							c.Close()
+							if err == nil {
+								success.Add(1)
+							}
+						}
+					})
+				}
+				if mode == "cancel" {
+					time.Sleep(1350 * time.Millisecond)
+					cancel()
+				}
+				group.Wait()
+				synctest.Wait()
+				elapsed := time.Since(start)
+				want, held := int32(24), 0
+				switch mode {
+				case "silent", "cancel":
+					want = 0
+					if mode == "cancel" && (probes.Load() != 1 || calls.Load() != 97) {
+						t.Error("multiplied unconfirmed probes")
+					}
+				case "short":
+					// Short callers already split their budget across ordinary waves.
+					if n.resolver.fallbackSlots != nil {
+						t.Error("short deadline used extra permit")
+					}
+				case "full":
+					held = 8
+					if elapsed > 4500*time.Millisecond {
+						t.Error("ordinary slot blocked by permit")
+					}
+				case "other-port":
+					if elapsed < 4*time.Second {
+						t.Error("unexpected cross-port shortcut")
+					}
+				default:
+					if elapsed > 2300*time.Millisecond {
+						t.Errorf("fallback delayed: %v", elapsed)
+					}
+					if mode == "reject" && probes.Load() != 1 {
+						t.Error("replayed rejected probe")
+					}
+				}
+				if success.Load() != want || elapsed > budget || active.Load() != 0 || len(n.resolver.fallbackSlots) != held || calls.Load() > 24*6 {
+					t.Fatalf("success=%d elapsed=%v active=%d held=%d calls=%d", success.Load(), elapsed, active.Load(), len(n.resolver.fallbackSlots), calls.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestWGDialFallbackRefill(t *testing.T) {
+	for _, mode := range []string{"sixth", "tail", "slow-old", "only-probe"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := wgTestNetwork(func(q dnsmessage.Type) (time.Duration, []string) {
+					if q == dnsmessage.TypeA {
+						return 10 * time.Millisecond, []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"}
+					}
+					return 900 * time.Millisecond, []string{"2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::4", "2001:db8::5", "2001:db8::6", "2001:db8::7"}
+				})
+				n.resolver.cache = map[string]wgAnswer{"feed.example": {ips: []netip.Addr{netip.MustParseAddr("192.0.2.99")}, expires: time.Now().Add(time.Minute)}}
+				n.resolver.lastSlow = time.Now().Add(time.Minute)
+				held := 0
+				if mode == "tail" {
+					// No fallback capacity: the last address must still get a turn.
+					held = 8
+					n.resolver.fallbackSlots = make(chan struct{}, held)
+					for range held {
+						n.resolver.fallbackSlots <- struct{}{}
+					}
+				}
+				var seen sync.Map
+				var active atomic.Int32
+				start := time.Now()
+				n.DialContextTCPAddrPort = func(ctx context.Context, a netip.AddrPort) (net.Conn, error) {
+					if _, dup := seen.LoadOrStore(a, true); dup {
+						t.Errorf("repeated %v", a)
+					}
+					if active.Add(1) > 5 {
+						t.Error("more than one fallback in flight")
+					}
+					defer active.Add(-1)
+					addr := a.Addr().String()
+					delay := time.Minute
+					switch mode {
+					case "sixth":
+						if addr == "2001:db8::2" {
+							delay = 240 * time.Millisecond
+						}
+					case "tail":
+						if addr == "2001:db8::7" {
+							delay = 240 * time.Millisecond
+						}
+					case "slow-old":
+						if addr == "192.0.2.99" {
+							delay = 5500 * time.Millisecond
+						}
+					case "only-probe":
+						if addr == "2001:db8::1" {
+							delay = 900 * time.Millisecond
+						} else {
+							if d := time.Until(start.Add(1500 * time.Millisecond)); d > 0 {
+								time.Sleep(d)
+							}
+							return nil, io.ErrUnexpectedEOF
+						}
+					}
+					select {
+					case <-time.After(delay):
+						return wgTestConn(), nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				limit := map[string]time.Duration{"sixth": 4500, "tail": 11500, "slow-old": 5500, "only-probe": 2150}[mode] * time.Millisecond
+				wgTestDial(t, n, "tcp", limit)
+				synctest.Wait()
+				if active.Load() != 0 || len(n.resolver.fallbackSlots) != held {
+					t.Error("dial or permit leaked")
+				}
+			})
+		})
+	}
+}
