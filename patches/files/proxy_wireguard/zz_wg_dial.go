@@ -10,6 +10,13 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 )
 
+// Fields are immutable after publication under wgResolver.mu. Only the
+// elected dial can close ready, and only after a successful handoff.
+type wgFallbackTrial struct {
+	target netip.AddrPort
+	ready  chan struct{}
+}
+
 // The coordinator owns all candidate ordering and deadlines. An unbuffered
 // handoff gives every successful connection exactly one owner, even on cancel.
 func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4, v6 bool) (conn net.Conn, err error) {
@@ -103,7 +110,16 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 	if bounded && time.Until(deadline) < 2400*time.Millisecond {
 		reserveUntil = time.Now().Add(time.Until(deadline) / 2)
 	}
-	launch := func() {
+	// A single stale address can hold the first slot for the entire caller
+	// deadline. Never cancel it just because it disappeared from DNS: the
+	// old address may still be the only reachable one after a lost SYN.
+	stale := flight != nil && len(a.ips) == 1 && !a.expires.IsZero() && !time.Now().Before(a.freshUntil) && v4 && v6 && n.hasV4 && n.hasV6
+	var rescue <-chan time.Time
+	var pending *wgLookup
+	var proven <-chan struct{}
+	var permit, shared chan struct{}
+	var leader *wgFallbackTrial
+	launch := func(slot chan struct{}) {
 		ip := targets[attempts]
 		waves := (len(targets) - attempts + maxConc - 1) / maxConc
 		limited := len(targets) > 1
@@ -119,6 +135,9 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 		}
 		next = time.Now().Add(delay)
 		go func() {
+			if slot != nil {
+				defer func() { <-slot }()
+			}
 			dialCtx := race
 			if limited {
 				budget := 4 * time.Second
@@ -180,7 +199,7 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 				}
 			}
 			if delay <= 0 || inFlight == 0 {
-				launch()
+				launch(nil)
 				continue
 			}
 			tick = time.After(delay)
@@ -201,6 +220,34 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 		}
 		select {
 		case <-ctx.Done():
+		case <-rescue:
+			rescue = nil
+			if attempts == maxConc && inFlight == maxConc && attempts < len(targets) && ctx.Err() == nil {
+				target := netip.AddrPortFrom(targets[attempts], port)
+				n.resolver.mu.Lock()
+				if n.resolver.fallbackSlots == nil {
+					n.resolver.fallbackSlots = make(chan struct{}, 8)
+				}
+				shared = n.resolver.fallbackSlots
+				if pending.trial == nil {
+					leader = &wgFallbackTrial{target: target, ready: make(chan struct{})}
+					pending.trial = leader
+					permit = shared
+				} else if pending.trial.target == target {
+					proven = pending.trial.ready
+				}
+				n.resolver.mu.Unlock()
+			}
+		case <-proven:
+			proven = nil
+			permit = shared
+		case permit <- struct{}{}:
+			if ctx.Err() != nil {
+				<-permit
+			} else {
+				launch(permit)
+			}
+			permit = nil
 		case <-tick:
 		case <-refresh:
 			refreshNow()
@@ -209,16 +256,32 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 			late += add(flight.first)
 		case <-done:
 			late += add(flight.final)
+			// Only a completed dual-stack refresh that displaced the lone stale
+			// IP can trigger a fifth attempt. Bound the wait independently of DNS
+			// latency and preserve ordinary pacing and short caller deadlines.
+			if stale && len(targets) == maxConc+1 && len(flight.final) == maxConc &&
+				!slices.Contains(flight.final, a.ips[0]) && !wgSameFamily(flight.final) &&
+				(!bounded || time.Until(deadline) >= 2*time.Second) {
+				pending = flight
+				rescue = time.After(time.Until(start.Add(1200 * time.Millisecond)))
+			}
 			if firstErr == nil {
 				firstErr = flight.err
 			}
 			flight = nil
 			early = nil
 		case r := <-results:
+			// A free ordinary slot takes priority over an extra permit. The
+			// unbuffered results channel still owns cancellation and cleanup.
+			permit = nil
+			proven = nil
 			inFlight--
 			if r.c != nil && r.err == nil && ctx.Err() == nil {
 				cancel()
 				n.resolver.promote(host, r.sample)
+				if leader != nil && leader.target.Addr() == r.sample.ip {
+					close(leader.ready)
+				}
 				return r.c, nil
 			}
 			if r.c != nil {

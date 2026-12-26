@@ -795,3 +795,101 @@ func TestWGDialDNSDeadline(t *testing.T) {
 		}
 	})
 }
+
+func TestWGDialSharedFallback(t *testing.T) {
+	for _, mode := range []string{"late", "fourth", "cancel", "slowold", "rtt330", "rtt600", "blackhole"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := wgTestNetwork(func(q dnsmessage.Type) (time.Duration, []string) {
+					if q == dnsmessage.TypeA {
+						return 10 * time.Millisecond, []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"}
+					}
+					if mode == "late" {
+						return 900 * time.Millisecond, []string{"2001:db8::1"}
+					}
+					return 850 * time.Millisecond, []string{"2001:db8::1"}
+				})
+				n.resolver.cache = map[string]wgAnswer{"feed.example": {ips: []netip.Addr{netip.MustParseAddr("192.0.2.99")}, expires: time.Now().Add(time.Minute)}}
+				n.resolver.lastSlow = time.Now().Add(time.Minute)
+				var active, peak, calls, won, quick atomic.Int32
+				n.DialContextTCPAddrPort = func(ctx context.Context, a netip.AddrPort) (net.Conn, error) {
+					calls.Add(1)
+					k := active.Add(1)
+					defer active.Add(-1)
+					for p := peak.Load(); p < k; p = peak.Load() {
+						if peak.CompareAndSwap(p, k) {
+							break
+						}
+					}
+					addr := a.Addr().String()
+					wait := time.Minute
+					if (mode == "late" && a.Addr().Is6()) || (mode == "fourth" && addr == "192.0.2.3") {
+						wait = 240 * time.Millisecond
+					}
+					if mode == "rtt330" && addr == "192.0.2.3" {
+						wait = 330 * time.Millisecond
+					}
+					if mode == "rtt600" && addr == "192.0.2.3" {
+						wait = 600 * time.Millisecond
+					}
+					if mode == "slowold" && addr == "192.0.2.99" {
+						wait = 1700 * time.Millisecond
+					}
+					select {
+					case <-time.After(wait):
+						return wgTestConn(), nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				var group sync.WaitGroup
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				defer cancel()
+				for range 24 {
+					group.Go(func() {
+						c, e := n.DialContext(ctx, "tcp", wgTestHost)
+						if c != nil {
+							c.Close()
+						}
+						if e == nil && c != nil {
+							won.Add(1)
+							if time.Since(start) < 2*time.Second {
+								quick.Add(1)
+							}
+						}
+					})
+				}
+				if mode == "cancel" {
+					time.Sleep(1300 * time.Millisecond)
+					cancel()
+				}
+				group.Wait()
+				synctest.Wait()
+				t.Logf("BURST %s %d %d %d %d %d", mode, time.Since(start).Milliseconds(), won.Load(), quick.Load(), peak.Load(), calls.Load())
+				elapsed := time.Since(start)
+				switch mode {
+				case "fourth", "late", "rtt330", "rtt600":
+					limit := map[string]time.Duration{"fourth": 2200, "late": 2200, "rtt330": 2600, "rtt600": 3800}[mode] * time.Millisecond
+					if elapsed > limit || calls.Load() != 120 {
+						t.Errorf("fallback stalled: %v attempts=%d", elapsed, calls.Load())
+					}
+				case "slowold", "cancel":
+					if peak.Load() > 97 || calls.Load() > 97 {
+						t.Error("unconfirmed fallback multiplied attempts")
+					}
+				case "blackhole":
+					if peak.Load() > 97 || calls.Load() > 120 || elapsed > 12*time.Second {
+						t.Error("blackhole amplified attempts or exceeded deadline")
+					}
+				}
+				if peak.Load() > 96+8 || active.Load() != 0 || (mode != "cancel" && mode != "blackhole" && won.Load() != 24) || ((mode == "cancel" || mode == "blackhole") && won.Load() != 0) {
+					t.Error("unexpected burst result")
+				}
+				if len(n.resolver.fallbackSlots) != 0 {
+					t.Fatal("slot leaked")
+				}
+			})
+		})
+	}
+}

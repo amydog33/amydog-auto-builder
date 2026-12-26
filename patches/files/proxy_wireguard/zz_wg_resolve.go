@@ -15,10 +15,12 @@ import (
 // One resolver per tunnel. Cache and flight decisions are made under the
 // same lock. Published address lists are immutable, including during promotion.
 type wgResolver struct {
-	mu       sync.Mutex
-	cache    map[string]wgAnswer
-	flights  map[string]*wgLookup
-	lastSlow time.Time
+	// Shared by all destinations on this tunnel. Only fallback dials use it.
+	fallbackSlots chan struct{}
+	mu            sync.Mutex
+	cache         map[string]wgAnswer
+	flights       map[string]*wgLookup
+	lastSlow      time.Time
 }
 
 type wgAnswer struct {
@@ -35,6 +37,9 @@ type wgDialSample struct {
 }
 
 type wgLookup struct {
+	// One trial per shared refresh. Further callers wait for proof that the
+	// queued address works before adding load to a congested tunnel.
+	trial        *wgFallbackTrial // guarded by wgResolver.mu
 	ready, done  chan struct{}
 	first, final []netip.Addr
 	err          error
