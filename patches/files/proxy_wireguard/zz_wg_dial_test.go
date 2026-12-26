@@ -1100,3 +1100,62 @@ func TestWGDialFallbackRefill(t *testing.T) {
 		})
 	}
 }
+func TestWGDialStaleTailBudget(t *testing.T) {
+	for _, target := range []string{"2001:db8::7", "2001:db8::10"} {
+		t.Run(target, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := wgTestNetwork(func(q dnsmessage.Type) (time.Duration, []string) {
+					if q == dnsmessage.TypeA {
+						return time.Millisecond, []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"}
+					}
+					return 900 * time.Millisecond, []string{
+						"2001:db8::4", "2001:db8::5", "2001:db8::6", "2001:db8::7",
+						"2001:db8::8", "2001:db8::9", "2001:db8::10",
+					}
+				})
+				n.resolver.cache = map[string]wgAnswer{
+					"feed.example": {ips: []netip.Addr{netip.MustParseAddr("192.0.2.99")}, expires: time.Now().Add(time.Minute)},
+				}
+				n.resolver.lastSlow = time.Now().Add(time.Minute)
+				n.resolver.fallbackSlots = make(chan struct{}, 8)
+				for range 8 {
+					n.resolver.fallbackSlots <- struct{}{}
+				}
+				var active, peak atomic.Int32
+				start := time.Now()
+				n.DialContextTCPAddrPort = func(ctx context.Context, a netip.AddrPort) (net.Conn, error) {
+					k := active.Add(1)
+					defer active.Add(-1)
+					for p := peak.Load(); p < k; p = peak.Load() {
+						if peak.CompareAndSwap(p, k) {
+							break
+						}
+					}
+					if a.Addr().String() == target {
+						select {
+						case <-time.After(2100 * time.Millisecond):
+							return wgTestConn(), nil
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				defer cancel()
+				c, err := n.DialContext(ctx, "tcp", wgTestHost)
+				if c != nil {
+					c.Close()
+				}
+				synctest.Wait()
+				if err != nil || c == nil || time.Since(start) >= 12*time.Second {
+					t.Fatalf("tail candidate %s did not connect: elapsed=%v err=%v", target, time.Since(start), err)
+				}
+				if peak.Load() > 5 || active.Load() != 0 || len(n.resolver.fallbackSlots) != 8 {
+					t.Fatalf("tail scheduling exceeded allowance: peak=%d active=%d slots=%d", peak.Load(), active.Load(), len(n.resolver.fallbackSlots))
+				}
+			})
+		})
+	}
+}

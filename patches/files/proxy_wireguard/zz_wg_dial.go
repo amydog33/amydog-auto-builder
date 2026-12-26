@@ -140,11 +140,8 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 		if !limited {
 			solo = ip
 		}
-		// A single-IP dial has no per-attempt timeout. If it is still live
-		// when filling the last four positions, only three slots can turn over.
 		remaining := len(targets) - attempts
 		waves := (remaining + maxConc - 1) / maxConc
-		reserveTail := slot == nil && solo.IsValid() && attempts >= maxConc && remaining == maxConc
 		attempts++
 		if slot == nil {
 			inFlight++
@@ -168,11 +165,6 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 			if limited {
 				budget := 4 * time.Second
 				if until, ok := race.Deadline(); ok {
-					// Preserve all earlier budgets. Only split a final wave that
-					// would otherwise occupy every slot until the caller expires.
-					if reserveTail && time.Until(until) <= budget {
-						waves++
-					}
 					budget = min(budget, time.Until(until)/time.Duration(waves))
 				}
 				var stop context.CancelFunc
@@ -210,7 +202,16 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 			return nil, &net.OpError{Op: "dial", Err: ctx.Err()}
 		}
 		var tick <-chan time.Time
-		if attempts < len(targets) && inFlight < maxConc {
+		limit := maxConc
+		// A stale single address can occupy one ordinary slot while a full
+		// dual-stack refresh adds a long tail. Once that tail is known and the
+		// first wave has been committed, one extra ordinary attempt lets the
+		// queue turn over without shortening the earlier candidates' budgets.
+		// Short answers and ordinary refreshes retain the four-dial cap.
+		if stale && len(targets) >= maxConc+5 && attempts >= maxConc {
+			limit++
+		}
+		if attempts < len(targets) && inFlight < limit {
 			delay := time.Until(next)
 			// Three cached IPs have already stalled. Let the shared refresh
 			// compete before the last slot is committed to a fourth old IP.

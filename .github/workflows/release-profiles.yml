@@ -22,7 +22,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: xray-v26.12.22-v5.9.83-release
+  group: xray-v26.12.22-v5.9.84-release
   cancel-in-progress: false
 
 jobs:
@@ -187,9 +187,9 @@ jobs:
           WEAK_SHA: ${{ needs.check-builds.outputs.weak_sha }}
         run: |
           $profiles = @(
-            @{ name = 'stable'; branch = 'windows-stable-v5968'; manifest = 'build-manifest-stable.json'; archive = 'xray-windows-amd64-v26.12.22-V5.9.83-stable.zip'; run = $env:STABLE_RUN_ID; sha = $env:STABLE_SHA },
-            @{ name = 'high-throughput'; branch = 'windows-high-throughput-v5968'; manifest = 'build-manifest-high-throughput.json'; archive = 'xray-windows-amd64-v26.12.22-V5.9.83-high-throughput.zip'; run = $env:HIGH_RUN_ID; sha = $env:HIGH_SHA },
-            @{ name = 'weak-network'; branch = 'windows-weak-network-v5968'; manifest = 'build-manifest-weak-network.json'; archive = 'xray-windows-amd64-v26.12.22-V5.9.83-weak-network.zip'; run = $env:WEAK_RUN_ID; sha = $env:WEAK_SHA }
+            @{ name = 'stable'; branch = 'windows-stable-v5968'; manifest = 'build-manifest-stable.json'; archive = 'xray-windows-amd64-v26.12.22-V5.9.84-stable.zip'; run = $env:STABLE_RUN_ID; sha = $env:STABLE_SHA },
+            @{ name = 'high-throughput'; branch = 'windows-high-throughput-v5968'; manifest = 'build-manifest-high-throughput.json'; archive = 'xray-windows-amd64-v26.12.22-V5.9.84-high-throughput.zip'; run = $env:HIGH_RUN_ID; sha = $env:HIGH_SHA },
+            @{ name = 'weak-network'; branch = 'windows-weak-network-v5968'; manifest = 'build-manifest-weak-network.json'; archive = 'xray-windows-amd64-v26.12.22-V5.9.84-weak-network.zip'; run = $env:WEAK_RUN_ID; sha = $env:WEAK_SHA }
           )
           $sourceHash = $null
           foreach ($profile in $profiles) {
@@ -200,7 +200,7 @@ jobs:
             $manifest = Get-Content -Raw $manifestPath | ConvertFrom-Json
             if ($manifest.schema -ne 2 -or $manifest.upstream_commit -ne 'cb0b20ee851d7fd68a903756b0c6ae3cd6486349') { throw "Unexpected upstream commit for $($profile.name)" }
             if ($manifest.profile -ne $profile.name -or $manifest.branch -ne $profile.branch) { throw "Manifest identity mismatch for $($profile.name)" }
-            if ($manifest.patch_version -ne 'V5.9.83' -or $manifest.upstream_tag -ne 'v26.12.22') { throw "Unexpected source version for $($profile.name)" }
+            if ($manifest.patch_version -ne 'V5.9.84' -or $manifest.upstream_tag -ne 'v26.12.22') { throw "Unexpected source version for $($profile.name)" }
             if ($manifest.run_id -ne $profile.run -or $manifest.commit -ne $profile.sha) { throw "Manifest does not match the Actions run for $($profile.name)" }
             if ($manifest.source_sha256 -notmatch '^[0-9a-f]{64}$') { throw "Invalid source fingerprint for $($profile.name)" }
             if ($manifest.helper_commit -ne $env:GITHUB_SHA) { throw "Build does not match the main revision for $($profile.name)" }
@@ -216,19 +216,19 @@ jobs:
       - name: Publish combined Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v26.12.22-v5.9.83
+          tag_name: v26.12.22-v5.9.84
           target_commitish: ${{ github.sha }}
-          name: Xray-core v26.12.22 - V5.9.83 Windows Profiles
+          name: Xray-core v26.12.22 - V5.9.84 Windows Profiles
           body: |
             基于 XTLS/Xray-core v26.12.22，适用于 Windows amd64。请下载对应版本的 ZIP 和同名 `.sha256` 文件。
 
-            **V5.9.83**：WireGuard 在首次双栈解析、近期缓存命中和单个旧地址被替换时，允许排在第 5 位的地址提前试连。首次试连快速报错时，发起者可顺延一个地址。只有确认连通后，同一次解析中符合条件的其他请求才使用该地址。每个隧道仍最多同时增加 8 路拨号，普通拨号名额独立计算。
+            **V5.9.84**：WireGuard 在旧地址仍占用拨号位置、双栈刷新形成较长候选队列时，临时允许一个普通候选进入队尾，避免第 7 个及更后候选因整波预算分摊而过早超时。只有完整双栈长队列且已提交首波时启用，普通四路拨号和短答案保持原上限。每个隧道仍最多同时增加 8 路拨号。
 
             **安全提示**：与 V5.9.79 一样，明文 VLESS 不提供链路加密。未设置证书固定、`verifyPeerCertByName`、ECH 或自定义证书的出站 TLS 可能跳过服务端证书验证。请优先使用加密传输并显式配置证书校验。
 
             从 V5.9.73 或更早版本升级时，请备份配置并将旧出站 `vnext` / `servers` 迁移到扁平 `settings`，VLESS / VMess 使用 `settings.multiplex`。升级前请运行 `xray.exe run -test -config config.json`。
 
-            [上一版 V5.9.82](https://github.com/amydog33/amydog-auto-builder/releases/tag/v26.12.22-v5.9.82)
+            [上一版 V5.9.82](https://github.com/amydog33/amydog-auto-builder/releases/tag/v26.12.22-v5.9.83)
           files: |
             dist/*.zip
             dist/*.zip.sha256

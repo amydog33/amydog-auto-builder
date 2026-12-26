@@ -27,7 +27,7 @@ jobs:
       XRAY_BUILD_PROFILE: ${{ inputs.profile }}
       UPSTREAM_TAG: v26.12.22
       UPSTREAM_SHA: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
-      PATCH_VERSION: V5.9.83
+      PATCH_VERSION: V5.9.84
     steps:
       - name: Checkout canonical helper source from main
         uses: actions/checkout@v4
@@ -106,7 +106,7 @@ jobs:
           foreach ($test in @('TestRoutedVLESSIsolation', 'TestRoutedVLESSValidation', 'TestUnconditionalBlockFastPath', 'TestWireguard', 'TestLeakFiltersAccepted', 'TestTCPLargeSegment', 'TestWARPTCPProfileParameters', 'TestWARPTCPRemoteStartupAndLossPolicy', 'TestWARPTCPFirstACKUndo', 'TestWARPTCPRecoveryTail', 'TestWARPTCPRecoveryFallback', 'TestWARPTCPRecoveryHoles', 'TestWARPTCPRoamingRTT', 'TestWARPTCPHeldSACKAndReuse', 'TestWARPTCPHeldPoolLimit', 'TestWARPTCPTailProbe', 'TestWGACKFilterAndSafety', 'TestWGSendUDPBatch', 'TestRaceDial', 'TestNoiseConcurrentHop', 'TestDNSCache', 'TestDNSLoopback', 'TestDNSClientDedupLogging')) {
             if (!(Select-String -Path $log -Pattern "^--- PASS: $test " -Quiet)) { throw "Missing required regression: $test" }
           }
-          foreach ($test in @('TestWARPTCPShortGap', 'TestWGDialLateFamily', 'TestWGDialStaleRefresh', 'TestWGDialSharedRefresh', 'TestWGDialFastPath', 'TestWGDialEarlyWinner', 'TestWGDialBudget', 'TestWGDialOwnership', 'TestWGDialBusyFamily', 'TestWGDialWarmBurst', 'TestWGDialPartialTimeout', 'TestWGDialDNSDeadline', 'TestWGDialPendingBurst', 'TestWGDialPromotedFallback', 'TestWGDialPartialWinner', 'TestWGDialLateRefresh', 'TestWGDialSharedFallback', 'TestWGDialExtendedFallback', 'TestWGDialFallbackRefill', 'TestWGBackoffWake', 'TestWGBackoffHandover', 'TestWGBackoffIsolation', 'TestNetTUNClientAndServer')) {
+          foreach ($test in @('TestWARPTCPShortGap', 'TestWGDialLateFamily', 'TestWGDialStaleRefresh', 'TestWGDialSharedRefresh', 'TestWGDialFastPath', 'TestWGDialEarlyWinner', 'TestWGDialBudget', 'TestWGDialOwnership', 'TestWGDialBusyFamily', 'TestWGDialWarmBurst', 'TestWGDialPartialTimeout', 'TestWGDialDNSDeadline', 'TestWGDialPendingBurst', 'TestWGDialPromotedFallback', 'TestWGDialPartialWinner', 'TestWGDialLateRefresh', 'TestWGDialSharedFallback', 'TestWGDialExtendedFallback', 'TestWGDialFallbackRefill', 'TestWGDialStaleTailBudget', 'TestWGBackoffWake', 'TestWGBackoffHandover', 'TestWGBackoffIsolation', 'TestNetTUNClientAndServer')) {
             if (!(Select-String -Path $log -Pattern "^--- PASS: $test " -Quiet)) { throw "Missing WireGuard regression: $test" }
           }
           if ($env:XRAY_BUILD_PROFILE -eq 'high-throughput') {
@@ -192,8 +192,8 @@ jobs:
         with:
           name: windows-${{ inputs.profile }}-v5968
           path: |
-            xray-windows-amd64-v26.12.22-V5.9.83-${{ inputs.profile }}.zip
-            xray-windows-amd64-v26.12.22-V5.9.83-${{ inputs.profile }}.zip.sha256
+            xray-windows-amd64-v26.12.22-V5.9.84-${{ inputs.profile }}.zip
+            xray-windows-amd64-v26.12.22-V5.9.84-${{ inputs.profile }}.zip.sha256
             build-manifest-${{ inputs.profile }}.json
           if-no-files-found: error
           retention-days: 14

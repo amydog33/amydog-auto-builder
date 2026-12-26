@@ -2,12 +2,16 @@
 
 ## Windows profile build and release
 
-- 固定上游：XTLS/Xray-core `v26.12.22`；当前补丁版本：`V5.9.83`；目标平台：Windows amd64。
+- 固定上游：XTLS/Xray-core `v26.12.22`；当前补丁版本：`V5.9.84`；目标平台：Windows amd64。
 - `main` 是公共补丁源码、测试和构建逻辑的唯一维护位置。构建使用 [v26.12.22 对应的上游提交](https://github.com/XTLS/Xray-core/commit/cb0b20ee851d7fd68a903756b0c6ae3cd6486349)，校验三份产物的上游提交、`main` 提交和补丁指纹。
 - `windows-stable-v5968`、`windows-high-throughput-v5968`、`windows-weak-network-v5968` 只保留 profile 对应的触发工作流；它们调用 `main` 上的统一构建工作流，不维护补丁副本。
-- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.12.22-v5.9.83`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
+- 修改 `main` 的公共源码或构建流程后，会自动并行启动三个 profile 构建，并等待全部通过后校验、发布；失败时不会更新 Release。也可在 `main` 手动运行 `Publish Windows Profile Release` 的 `Run workflow` 重新构建。统一 Release：`v26.12.22-v5.9.84`；发布门禁检查三个 profile 最新成功构建来自相同 `main` 源码，并核对每个 ZIP 的 SHA-256。
 - Release 必须包含三份带 profile 后缀的 ZIP 和三份 `.sha256` 文件。SHA-256 sidecar 需要与 ZIP 实际摘要一致。
 - 旧 staging 分支 `windows-tcp-profiles-v5968` 的构建工作流已停用，不用于发布。
+
+## V5.9.84：修正 WireGuard 队尾候选预算
+
+旧地址仍在握手、完整双栈刷新形成较长候选队列时，首波拨号提交后临时开放一个普通队尾位置，使第 7 个及更后候选保持约 4 秒的单次握手预算。该条件只对确认存在旧地址且候选数足够的长队列生效；短答案、普通刷新和原有四路拨号场景保持原并发上限。回归覆盖 2.1 秒慢握手、队尾第 7/10 个候选、取消、并发峰值和 fallback 令牌回收。
 
 ## V5.9.83：缩短 WireGuard 多地址建连等待
 
