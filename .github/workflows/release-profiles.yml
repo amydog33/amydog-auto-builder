@@ -228,7 +228,7 @@ jobs:
 
             从 V5.9.73 或更早版本升级时，请备份配置并将旧出站 `vnext` / `servers` 迁移到扁平 `settings`，VLESS / VMess 使用 `settings.multiplex`。升级前请运行 `xray.exe run -test -config config.json`。
 
-            [上一版 V5.9.82](https://github.com/amydog33/amydog-auto-builder/releases/tag/v26.12.22-v5.9.83)
+            [上一版 V5.9.83](https://github.com/amydog33/amydog-auto-builder/releases/tag/v26.12.22-v5.9.83)
           files: |
             dist/*.zip
             dist/*.zip.sha256
