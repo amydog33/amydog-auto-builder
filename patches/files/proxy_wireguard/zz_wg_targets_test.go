@@ -67,3 +67,43 @@ func BenchmarkWGMerge(b *testing.B) {
 		}
 	}
 }
+
+func TestWGInterleaveAnswers(t *testing.T) {
+	ips := wgMergeFixture(16)
+	var v4, v6 []netip.Addr
+	for i := 0; i < len(ips); i += 2 {
+		v4 = append(v4, ips[i])
+		v6 = append(v6, ips[i+1])
+	}
+	for a := 0; a <= len(v4); a++ {
+		for b := 0; b <= len(v6); b++ {
+			var want []netip.Addr
+			for i := range max(a, b) {
+				if i < a {
+					want = append(want, v4[i])
+				}
+				if i < b {
+					want = append(want, v6[i])
+				}
+			}
+			if !slices.Equal(want, wgInterleaveAnswers(v4[:a], v6[:b])) {
+				t.Fatalf("v4=%d v6=%d", a, b)
+			}
+		}
+	}
+}
+
+func TestWGTargetIndexIsolation(t *testing.T) {
+	ips := wgMergeFixture(1024)
+	for i := range 16 {
+		t.Run("concurrent", func(t *testing.T) {
+			t.Parallel()
+			for _, n := range []int{512, 33, 513, 128, 512} {
+				input := ips[i : i+n]
+				if !slices.Equal(wgMergeTargets(nil, input, 0, true, true), input) {
+					t.Fatalf("worker=%d size=%d", i, n)
+				}
+			}
+		})
+	}
+}

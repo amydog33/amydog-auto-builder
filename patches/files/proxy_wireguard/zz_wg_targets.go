@@ -3,7 +3,12 @@ package wireguard
 import (
 	"net/netip"
 	"slices"
+	"sync"
 )
+
+// Only ordinary-sized scratch maps are recycled. Never retain an answer
+// or share a live index between concurrent dials.
+var wgTargetIndexes sync.Pool
 
 // targets belongs to one dial. ips can be shared by concurrent DNS readers.
 func wgMergeTargets(targets, ips []netip.Addr, attempts int, v4, v6 bool) []netip.Addr {
@@ -18,7 +23,12 @@ func wgMergeTargets(targets, ips []netip.Addr, attempts int, v4, v6 bool) []neti
 		if seen == nil && len(targets) >= 32 && len(ips) >= 8 {
 			// Bound speculative capacity for duplicate-heavy or filtered input.
 			size := max(len(targets), min(len(ips), 512))
-			seen = make(map[netip.Addr]struct{}, size)
+			if size <= 512 {
+				seen, _ = wgTargetIndexes.Get().(map[netip.Addr]struct{})
+			}
+			if seen == nil {
+				seen = make(map[netip.Addr]struct{}, size)
+			}
 			targets = slices.Grow(targets, size-len(targets))
 			for _, addr := range targets {
 				seen[addr] = struct{}{}
@@ -37,6 +47,10 @@ func wgMergeTargets(targets, ips []netip.Addr, attempts int, v4, v6 bool) []neti
 		}
 		targets = append(targets, ip)
 	}
+	if seen != nil && len(seen) <= 512 {
+		clear(seen)
+		wgTargetIndexes.Put(seen)
+	}
 	// Rotate only the untried suffix from [old,new] to [new,old].
 	if before > attempts && len(targets) > before {
 		slices.Reverse(targets[attempts:before])
@@ -44,4 +58,22 @@ func wgMergeTargets(targets, ips []netip.Addr, attempts int, v4, v6 bool) []neti
 		slices.Reverse(targets[attempts:])
 	}
 	return targets
+}
+
+// Both DNS lanes publish immutable address lists. A single-family answer
+// can be reused; a dual-stack answer needs exactly one new backing array.
+func wgInterleaveAnswers(v4, v6 []netip.Addr) []netip.Addr {
+	if len(v4) == 0 {
+		return v6
+	}
+	if len(v6) == 0 {
+		return v4
+	}
+	out := make([]netip.Addr, 0, len(v4)+len(v6))
+	n := min(len(v4), len(v6))
+	for i := 0; i < n; i++ {
+		out = append(out, v4[i], v6[i])
+	}
+	out = append(out, v4[n:]...)
+	return append(out, v6[n:]...)
 }
