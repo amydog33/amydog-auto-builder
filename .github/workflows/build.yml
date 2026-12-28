@@ -77,7 +77,7 @@ jobs:
         working-directory: xray
         shell: pwsh
         run: |
-          $assetSha = (Invoke-RestMethod -Uri 'https://api.github.com/repos/XTLS/Xray-rules-dat/commits/release').sha
+          $assetSha = (Invoke-RestMethod -MaximumRetryCount 3 -RetryIntervalSec 5 -TimeoutSec 45 -Headers @{ Authorization = 'Bearer ${{ github.token }}' } -Uri 'https://api.github.com/repos/XTLS/Xray-rules-dat/commits/release').sha
           if ($assetSha -notmatch '^[0-9a-f]{40}$') { throw "Unexpected rules asset commit: $assetSha" }
           $base = "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/$assetSha"
           New-Item -ItemType Directory -Force resources | Out-Null
@@ -88,8 +88,8 @@ jobs:
           foreach ($asset in $assets) {
             $dataPath = "resources/$($asset.local).dat"
             $sumPath = "$dataPath.sha256sum"
-            Invoke-WebRequest -Uri "$base/$($asset.remote).dat" -OutFile $dataPath
-            Invoke-WebRequest -Uri "$base/$($asset.remote).dat.sha256sum" -OutFile $sumPath
+            Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 -TimeoutSec 90 -Uri "$base/$($asset.remote).dat" -OutFile $dataPath
+            Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 -TimeoutSec 90 -Uri "$base/$($asset.remote).dat.sha256sum" -OutFile $sumPath
             $expected = ((Get-Content -Raw $sumPath).Trim() -split '\s+')[0].ToLowerInvariant()
             $actual = (Get-FileHash -Algorithm SHA256 $dataPath).Hash.ToLowerInvariant()
             if ($expected -notmatch '^[0-9a-f]{64}$' -or $expected -ne $actual) { throw "SHA-256 validation failed for $dataPath" }
