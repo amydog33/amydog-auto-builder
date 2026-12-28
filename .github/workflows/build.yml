@@ -102,7 +102,11 @@ jobs:
           $external = '^(TestDOHNameServer|TestQUICNameServer|TestTCPLocalNameServer|TestLocalNameServer)($|With)|^TestECHDial$'
           $log = "$env:RUNNER_TEMP/windows-tests.log"
           go test -mod=readonly -p 2 -parallel 2 -v -count=1 -timeout 20m -skip $external ./... 2>&1 | Tee-Object -FilePath $log | Where-Object { $_ -match '^(ok\s|FAIL|--- FAIL|panic:|fatal error:|# )' }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) {
+            $failures = Select-String -Path $log -Pattern '^--- FAIL: [a-zA-Z0-9_]+' | Select-Object -First 8
+            foreach ($failure in $failures) { Write-Host "::error::Windows regression $($failure.Matches[0].Value)" }
+            throw 'Go suite failed; see uploaded Windows test log'
+          }
           foreach ($test in @('TestRoutedVLESSIsolation', 'TestRoutedVLESSValidation', 'TestUnconditionalBlockFastPath', 'TestWireguard', 'TestLeakFiltersAccepted', 'TestTCPLargeSegment', 'TestWARPTCPProfileParameters', 'TestWARPTCPRemoteStartupAndLossPolicy', 'TestWARPTCPFirstACKUndo', 'TestWARPTCPRecoveryTail', 'TestWARPTCPRecoveryFallback', 'TestWARPTCPRecoveryHoles', 'TestWARPTCPRoamingRTT', 'TestWARPTCPHeldSACKAndReuse', 'TestWARPTCPHeldPoolLimit', 'TestWARPTCPTailProbe', 'TestWGACKFilterAndSafety', 'TestWGSendUDPBatch', 'TestRaceDial', 'TestNoiseConcurrentHop', 'TestDNSCache', 'TestDNSLoopback', 'TestDNSClientDedupLogging')) {
             if (!(Select-String -Path $log -Pattern "^--- PASS: $test " -Quiet)) { throw "Missing required regression: $test" }
           }
