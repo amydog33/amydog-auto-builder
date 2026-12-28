@@ -5,6 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+# Include release checks in the explicit CI unittest suite.
+from .test_release_metadata import ReleaseMetadata
 from .common import checked_rewrite, pinned_section
 from .compatibility import require, verify_inputs
 from .dns_and_sockopt import _patch_race_dial
