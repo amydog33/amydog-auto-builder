@@ -1,0 +1,15 @@
+name: Windows candidate builds
+on:
+  push:
+    branches: ['maintenance/version-check-5984']
+permissions:
+  contents: read
+jobs:
+  test-and-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [stable, high-throughput, weak-network]
+    uses: ./.github/workflows/build.yml
+    with:
+      profile: ${{ matrix.profile }}

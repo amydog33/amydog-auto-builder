@@ -29,11 +29,11 @@ jobs:
       UPSTREAM_SHA: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
       PATCH_VERSION: V5.9.84
     steps:
-      - name: Checkout canonical helper source from main
+      - name: Checkout helper source
         uses: actions/checkout@v4
         with:
           repository: amydog33/amydog-auto-builder
-          ref: main
+          ref: ${{ github.ref_name == 'maintenance/version-check-5984' && github.sha || 'main' }}
           path: helper
       - name: Checkout clean Xray v26.12.22
         uses: actions/checkout@v4
