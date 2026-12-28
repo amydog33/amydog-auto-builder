@@ -1,0 +1,69 @@
+package wireguard
+
+import (
+	"net/netip"
+	"slices"
+	"testing"
+)
+
+func wgOriginalMerge(targets, ips []netip.Addr, attempts int, v4, v6 bool) []netip.Addr {
+	before := len(targets)
+	for _, ip := range ips {
+		if (ip.Is4() && v4 || ip.Is6() && v6) && !slices.Contains(targets, ip) {
+			targets = append(targets, ip)
+		}
+	}
+	// Prefer new answers over untried stale IPs, keeping the attempted prefix
+	// fixed so that an address can never be launched twice.
+	if before > attempts && len(targets) > before {
+		targets = slices.Concat(targets[:attempts], targets[before:], targets[attempts:before])
+	}
+	return targets
+}
+
+func wgMergeFixture(n int) []netip.Addr {
+	ips := make([]netip.Addr, n)
+	for i := range ips {
+		ips[i] = netip.AddrFrom4([4]byte{192, 0, byte(i >> 8), byte(i)})
+		if i%2 != 0 {
+			ips[i] = netip.AddrFrom16([16]byte{0x20, 1, 0xd, 0xb8, 14: byte(i >> 8), byte(i)})
+		}
+	}
+	return ips
+}
+
+func TestWGMergeTargets(t *testing.T) {
+	for _, size := range []int{0, 1, 8, 31, 32, 33, 128} {
+		base := wgMergeFixture(size)
+		fresh := wgMergeFixture(size + 9)
+		ips := slices.Concat(fresh, fresh, []netip.Addr{{}})
+		snapshot := slices.Clone(ips)
+		for k := 0; k <= size; k++ {
+			for mask := range 4 {
+				v4, v6 := mask&1 != 0, mask&2 != 0
+				want := wgOriginalMerge(slices.Clone(base), ips, k, v4, v6)
+				got := wgMergeTargets(slices.Clone(base), ips, k, v4, v6)
+				if !slices.Equal(got, want) || !slices.Equal(snapshot, ips) {
+					t.Fatalf("size=%d attempts=%d mask=%d", size, k, mask)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkWGMerge(b *testing.B) {
+	for name, n := range map[string]int{"small": 8, "large": 512} {
+		ips := wgMergeFixture(n)
+		for label, merge := range map[string]func([]netip.Addr, []netip.Addr, int, bool, bool) []netip.Addr{
+			"old": wgOriginalMerge,
+			"new": wgMergeTargets,
+		} {
+			b.Run(name+"/"+label, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					merge(nil, ips, 0, true, true)
+				}
+			})
+		}
+	}
+}
