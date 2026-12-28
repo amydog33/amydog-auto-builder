@@ -16,7 +16,10 @@ func wgMergeTargets(targets, ips []netip.Addr, attempts int, v4, v6 bool) []neti
 		// Keep small answers allocation-light. Index long lists once, even
 		// when a late DNS response repeats the entire first answer.
 		if seen == nil && len(targets) >= 32 && len(ips) >= 8 {
-			seen = make(map[netip.Addr]struct{}, len(targets))
+			// Bound speculative capacity for duplicate-heavy or filtered input.
+			size := max(len(targets), min(len(ips), 512))
+			seen = make(map[netip.Addr]struct{}, size)
+			targets = slices.Grow(targets, size-len(targets))
 			for _, addr := range targets {
 				seen[addr] = struct{}{}
 			}
