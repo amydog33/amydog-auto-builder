@@ -178,6 +178,8 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 	if canRefresh {
 		refresh = time.After(time.Second)
 	}
+	var staggerTimer wgStaggerTimer
+	defer staggerTimer.stop()
 	var firstErr error
 	refreshNow := func() {
 		refresh = nil
@@ -225,7 +227,7 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 				launch(nil)
 				continue
 			}
-			tick = time.After(delay)
+			tick = staggerTimer.arm(delay)
 		}
 		if inFlight == 0 && !fallbackActive && flight == nil {
 			if refresh != nil {

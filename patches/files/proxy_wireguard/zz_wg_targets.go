@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"time"
 )
 
 // Only ordinary-sized scratch maps are recycled. Never retain an answer
@@ -23,13 +24,12 @@ func wgMergeTargets(targets, ips []netip.Addr, attempts int, v4, v6 bool) []neti
 		if seen == nil && len(targets)+len(ips) >= 32 && len(ips) >= 8 {
 			// Bound speculative capacity for duplicate-heavy or filtered input.
 			size := min(max(len(targets)+len(ips), 32), 512)
-			if size <= 512 {
+			if len(targets) <= 512 {
 				seen, _ = wgTargetIndexes.Get().(map[netip.Addr]struct{})
 			}
 			if seen == nil {
 				seen = make(map[netip.Addr]struct{}, size)
 			}
-			targets = slices.Grow(targets, size-len(targets))
 			for _, addr := range targets {
 				seen[addr] = struct{}{}
 			}
@@ -43,7 +43,7 @@ func wgMergeTargets(targets, ips []netip.Addr, attempts int, v4, v6 bool) []neti
 			continue
 		}
 		if len(targets) == 0 {
-			targets = slices.Grow(targets, min(len(ips), 32))
+			targets = slices.Grow(targets, min(len(ips), 512))
 		}
 		targets = append(targets, ip)
 	}
@@ -76,4 +76,23 @@ func wgInterleaveAnswers(v4, v6 []netip.Addr) []netip.Addr {
 	}
 	out = append(out, v4[n:]...)
 	return append(out, v6[n:]...)
+}
+
+// One timer per coordinator. Only the select loop calls arm or stop.
+// Go 1.23+ guarantees Reset cannot deliver a tick from the previous deadline.
+type wgStaggerTimer struct{ timer *time.Timer }
+
+func (t *wgStaggerTimer) arm(delay time.Duration) <-chan time.Time {
+	if t.timer == nil {
+		t.timer = time.NewTimer(delay)
+	} else {
+		t.timer.Reset(delay)
+	}
+	return t.timer.C
+}
+
+func (t *wgStaggerTimer) stop() {
+	if t.timer != nil {
+		t.timer.Stop()
+	}
 }

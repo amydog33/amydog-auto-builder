@@ -4,6 +4,8 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func wgOriginalMerge(targets, ips []netip.Addr, attempts int, v4, v6 bool) []netip.Addr {
@@ -106,4 +108,49 @@ func TestWGTargetIndexIsolation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWGStaggerTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var timer wgStaggerTimer
+		timer.stop() // coordinator exited before any stagger
+		start := time.Now()
+		first := timer.arm(time.Second)
+		time.Sleep(time.Second) // first deadline passes without a receiver
+		if next := timer.arm(2 * time.Second); next != first {
+			t.Fatal("replaced the timer channel")
+		}
+		if tick := <-first; tick.Sub(start) != 3*time.Second {
+			t.Fatalf("tick arrived at %v", tick.Sub(start))
+		}
+		timer.arm(time.Second)
+		timer.stop()
+		time.Sleep(2 * time.Second)
+		select {
+		case <-first:
+			t.Fatal("stopped timer delivered a tick")
+		default:
+		}
+	})
+}
+
+func BenchmarkWGStaggerTimer(b *testing.B) {
+	b.Run("after", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			for range 4 {
+				<-time.After(0)
+			}
+		}
+	})
+	b.Run("reuse", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var timer wgStaggerTimer
+			for range 4 {
+				<-timer.arm(0)
+			}
+			timer.stop()
+		}
+	})
 }
