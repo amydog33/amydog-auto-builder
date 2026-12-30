@@ -29,11 +29,11 @@ jobs:
       UPSTREAM_SHA: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
       PATCH_VERSION: V5.9.84
     steps:
-      - name: Checkout canonical helper source from main
+      - name: Checkout helper source
         uses: actions/checkout@v4
         with:
           repository: amydog33/amydog-auto-builder
-          ref: main
+          ref: ${{ github.ref_name == 'maintenance/version-check-5984' && github.sha || 'main' }}
           path: helper
       - name: Checkout clean Xray v26.12.22
         uses: actions/checkout@v4
@@ -77,7 +77,7 @@ jobs:
         working-directory: xray
         shell: pwsh
         run: |
-          $assetSha = (Invoke-RestMethod -Uri 'https://api.github.com/repos/XTLS/Xray-rules-dat/commits/release').sha
+          $assetSha = (Invoke-RestMethod -MaximumRetryCount 3 -RetryIntervalSec 5 -TimeoutSec 45 -Headers @{ Authorization = 'Bearer ${{ github.token }}' } -Uri 'https://api.github.com/repos/XTLS/Xray-rules-dat/commits/release').sha
           if ($assetSha -notmatch '^[0-9a-f]{40}$') { throw "Unexpected rules asset commit: $assetSha" }
           $base = "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/$assetSha"
           New-Item -ItemType Directory -Force resources | Out-Null
@@ -88,8 +88,8 @@ jobs:
           foreach ($asset in $assets) {
             $dataPath = "resources/$($asset.local).dat"
             $sumPath = "$dataPath.sha256sum"
-            Invoke-WebRequest -Uri "$base/$($asset.remote).dat" -OutFile $dataPath
-            Invoke-WebRequest -Uri "$base/$($asset.remote).dat.sha256sum" -OutFile $sumPath
+            Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 -TimeoutSec 90 -Uri "$base/$($asset.remote).dat" -OutFile $dataPath
+            Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 -TimeoutSec 90 -Uri "$base/$($asset.remote).dat.sha256sum" -OutFile $sumPath
             $expected = ((Get-Content -Raw $sumPath).Trim() -split '\s+')[0].ToLowerInvariant()
             $actual = (Get-FileHash -Algorithm SHA256 $dataPath).Hash.ToLowerInvariant()
             if ($expected -notmatch '^[0-9a-f]{64}$' -or $expected -ne $actual) { throw "SHA-256 validation failed for $dataPath" }
@@ -102,11 +102,15 @@ jobs:
           $external = '^(TestDOHNameServer|TestQUICNameServer|TestTCPLocalNameServer|TestLocalNameServer)($|With)|^TestECHDial$'
           $log = "$env:RUNNER_TEMP/windows-tests.log"
           go test -mod=readonly -p 2 -parallel 2 -v -count=1 -timeout 20m -skip $external ./... 2>&1 | Tee-Object -FilePath $log | Where-Object { $_ -match '^(ok\s|FAIL|--- FAIL|panic:|fatal error:|# )' }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) {
+            $failures = Select-String -Path $log -Pattern '^--- FAIL: [a-zA-Z0-9_]+' | Select-Object -First 8
+            foreach ($failure in $failures) { Write-Host "::error::Windows regression $($failure.Matches[0].Value)" }
+            throw 'Go suite failed; see uploaded Windows test log'
+          }
           foreach ($test in @('TestRoutedVLESSIsolation', 'TestRoutedVLESSValidation', 'TestUnconditionalBlockFastPath', 'TestWireguard', 'TestLeakFiltersAccepted', 'TestTCPLargeSegment', 'TestWARPTCPProfileParameters', 'TestWARPTCPRemoteStartupAndLossPolicy', 'TestWARPTCPFirstACKUndo', 'TestWARPTCPRecoveryTail', 'TestWARPTCPRecoveryFallback', 'TestWARPTCPRecoveryHoles', 'TestWARPTCPRoamingRTT', 'TestWARPTCPHeldSACKAndReuse', 'TestWARPTCPHeldPoolLimit', 'TestWARPTCPTailProbe', 'TestWGACKFilterAndSafety', 'TestWGSendUDPBatch', 'TestRaceDial', 'TestNoiseConcurrentHop', 'TestDNSCache', 'TestDNSLoopback', 'TestDNSClientDedupLogging')) {
             if (!(Select-String -Path $log -Pattern "^--- PASS: $test " -Quiet)) { throw "Missing required regression: $test" }
           }
-          foreach ($test in @('TestWARPTCPShortGap', 'TestWGDialLateFamily', 'TestWGDialStaleRefresh', 'TestWGDialSharedRefresh', 'TestWGDialFastPath', 'TestWGDialEarlyWinner', 'TestWGDialBudget', 'TestWGDialOwnership', 'TestWGDialBusyFamily', 'TestWGDialWarmBurst', 'TestWGDialPartialTimeout', 'TestWGDialDNSDeadline', 'TestWGDialPendingBurst', 'TestWGDialPromotedFallback', 'TestWGDialPartialWinner', 'TestWGDialLateRefresh', 'TestWGDialSharedFallback', 'TestWGDialExtendedFallback', 'TestWGDialFallbackRefill', 'TestWGDialStaleTailBudget', 'TestWGBackoffWake', 'TestWGBackoffHandover', 'TestWGBackoffIsolation', 'TestNetTUNClientAndServer')) {
+          foreach ($test in @('TestWARPTCPShortGap', 'TestWGDialLateFamily', 'TestWGDialStaleRefresh', 'TestWGDialSharedRefresh', 'TestWGDialFastPath', 'TestWGDialEarlyWinner', 'TestWGDialBudget', 'TestWGDialOwnership', 'TestWGDialBusyFamily', 'TestWGDialWarmBurst', 'TestWGDialPartialTimeout', 'TestWGDialDNSDeadline', 'TestWGDialPendingBurst', 'TestWGDialPromotedFallback', 'TestWGDialPartialWinner', 'TestWGDialLateRefresh', 'TestWGDialSharedFallback', 'TestWGDialExtendedFallback', 'TestWGDialFallbackRefill', 'TestWGDialStaleTailBudget', 'TestWGMergeTargets', 'TestWGInterleaveAnswers', 'TestWGTargetIndexIsolation', 'TestWGStaggerTimer', 'TestWGBackoffWake', 'TestWGBackoffHandover', 'TestWGBackoffIsolation', 'TestNetTUNClientAndServer')) {
             if (!(Select-String -Path $log -Pattern "^--- PASS: $test " -Quiet)) { throw "Missing WireGuard regression: $test" }
           }
           if ($env:XRAY_BUILD_PROFILE -eq 'high-throughput') {

@@ -136,19 +136,16 @@ func (n *Net) resolve(ctx context.Context, host string, f *wgLookup) {
 				grace = time.After(wait)
 			}
 		case <-grace:
-			f.first = slices.Concat(v4, v6)
+			// Only one family has arrived. Its backing array is immutable.
+			f.first = v4
+			if len(f.first) == 0 {
+				f.first = v6
+			}
 			close(f.ready)
 			grace = nil
 		}
 	}
-	for i := 0; i < len(v4) || i < len(v6); i++ {
-		if i < len(v4) {
-			f.final = append(f.final, v4[i])
-		}
-		if i < len(v6) {
-			f.final = append(f.final, v6[i])
-		}
-	}
+	f.final = wgInterleaveAnswers(v4, v6)
 	r := &n.resolver
 	r.mu.Lock()
 	defer r.mu.Unlock()

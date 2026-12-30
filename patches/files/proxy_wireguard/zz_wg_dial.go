@@ -46,16 +46,7 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 	var targets []netip.Addr
 	add := func(ips []netip.Addr) int {
 		before := len(targets)
-		for _, ip := range ips {
-			if (ip.Is4() && v4 || ip.Is6() && v6) && !slices.Contains(targets, ip) {
-				targets = append(targets, ip)
-			}
-		}
-		// Prefer new answers over untried stale IPs, keeping the attempted prefix
-		// fixed so that an address can never be launched twice.
-		if before > attempts && len(targets) > before {
-			targets = slices.Concat(targets[:attempts], targets[before:], targets[attempts:before])
-		}
+		targets = wgMergeTargets(targets, ips, attempts, v4, v6)
 		return len(targets) - before
 	}
 	add(a.ips)
@@ -187,6 +178,8 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 	if canRefresh {
 		refresh = time.After(time.Second)
 	}
+	var staggerTimer wgStaggerTimer
+	defer staggerTimer.stop()
 	var firstErr error
 	refreshNow := func() {
 		refresh = nil
@@ -234,7 +227,7 @@ func (n *Net) dialResolvedTCP(ctx context.Context, host string, port uint16, v4,
 				launch(nil)
 				continue
 			}
-			tick = time.After(delay)
+			tick = staggerTimer.arm(delay)
 		}
 		if inFlight == 0 && !fallbackActive && flight == nil {
 			if refresh != nil {
