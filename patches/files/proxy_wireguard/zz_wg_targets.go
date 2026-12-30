@@ -20,9 +20,9 @@ func wgMergeTargets(targets, ips []netip.Addr, attempts int, v4, v6 bool) []neti
 		}
 		// Keep small answers allocation-light. Index long lists once, even
 		// when a late DNS response repeats the entire first answer.
-		if seen == nil && len(targets) >= 32 && len(ips) >= 8 {
+		if seen == nil && len(targets)+len(ips) >= 32 && len(ips) >= 8 {
 			// Bound speculative capacity for duplicate-heavy or filtered input.
-			size := max(len(targets), min(len(ips), 512))
+			size := min(max(len(targets)+len(ips), 32), 512)
 			if size <= 512 {
 				seen, _ = wgTargetIndexes.Get().(map[netip.Addr]struct{})
 			}
